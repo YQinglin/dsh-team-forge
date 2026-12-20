@@ -1,0 +1,50 @@
+<p align="center"><img src="assets/icon.png" width="96" height="96" alt="TeamForge"></p>
+
+# TeamForge · AI Team Planner
+
+[简体中文](README.md) · English · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+
+Turn a development request into a team plan in DeepSeek Harness. TeamForge scans the workspace and proposes roles, task dependencies, verification commands and independent reviews based on the scope of the work.
+
+> **Creating and running a team requires [@nanmicoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams#readme).** Install and enable it separately. Preview works with TeamForge alone.
+
+## Install in DSH Desktop
+
+1. For team creation, search the plugin market for `dsh-agent-teams` by NanmiCoder and enable it.
+2. Download and extract this repository. In Plugins, choose Add plugin → Install third-party plugin. Enter the path to the folder containing `package.json` and `cordis.patch.yml`. Install and enable `dsh-team-forge`.
+3. Reload if prompted. Open a new session in the target workspace.
+
+Upgrading from `olo-team-init`? Resolve pending drafts before disabling the old plugin. The command has changed and in-memory progress does not migrate.
+
+## Preview a plan
+
+```text
+/team-forge --preview Add a date filter to the orders page
+```
+
+Preview scans the workspace and validates a proposed plan without saving a team or dispatching tasks. Run the command again without `--preview` to create a draft.
+
+## Create a team
+
+```text
+/team-forge Add a date filter to the orders page
+```
+
+The current session leads the team. Agent Teams saves a staged draft with at least one member **before approval**. Wait until the full plan appears before approving it in the native panel. The following chat controls use the exact Chinese phrases shown.
+
+| Reply | Effect |
+|---|---|
+| `改：增加独立审查人员` | Request an independent reviewer. Give a reason when changing a task contract. |
+| `确认启动` | Approve the displayed plan where chat approval is available. |
+| `继续初始化` | Check upstream state and resume. If the records disagree, inspect the native panel. |
+| `取消` | Stop planning. Discard saved drafts separately in the native panel. |
+
+## Compatibility and tests
+
+If team creation is unavailable, check that both plugins are enabled in the same environment. Check tool permissions and approval options, then start a new session. The reference setup uses DSH Desktop `0.15.1`, Harness `0.2.3-alpha.4` and Agent Teams `0.1.34`.
+
+Run `npm test`. Set `DSH_MODULE_ROOT` to the DSH installation's `node_modules` directory for the additional host integration test with simulated upstream tools.
+
+## Acknowledgments
+
+Thanks to [NanmiCoder](https://github.com/NanmiCoder) for [dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams), which runs team members, coordinates tasks and enforces quality gates.

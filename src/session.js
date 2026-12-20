@@ -1,0 +1,112 @@
+import { canonical, taskArguments } from './plan.js'
+
+// 上游工具名称集中在这里，便于升级时核对。
+export const prefix = 'agent_teams_'
+export const baseTools = ['status', 'create', 'add_member', 'create_task']
+const compare = (a, b) => canonical(a) === canonical(b)
+const amendmentFields = ['objective', 'acceptance', 'verify', 'inScope', 'outOfScope']
+const editableFields = ['subject', 'description', 'assignee', 'dependencies']
+
+/** 核对公开快照和已确认写入的回执。
+ * @param state 当前初始化状态。
+ * @param snapshot 上游公开状态。
+ */
+export function matches(state, snapshot) {
+  if (snapshot.team_id !== state.teamId || snapshot.phase !== 'staged') return false
+  if (!Array.isArray(snapshot.members) || !Array.isArray(snapshot.tasks)) return false
+  if (snapshot.members.length !== state.members.size || snapshot.tasks.length !== state.tasks.size) return false
+  return snapshot.members.every(member => {
+    const expected = state.members.get(member.name)
+    return expected && (member.role ?? '') === expected.role &&
+      ['provider','model','reasoning_effort','tool_policy'].every(key => expected[key] === undefined || member[key] === expected[key])
+  }) && snapshot.tasks.every(task => {
+    const expected = [...state.tasks.values()].find(record => record.realId === task.id)?.args
+    return expected && task.status === 'pending' && task.subject === expected.subject &&
+      task.kind === expected.kind && (task.assignee || '') === (expected.assignee || '') &&
+      compare([...(task.dependencies ?? [])].sort(), [...expected.dependencies].sort()) &&
+      [...amendmentFields, 'reviewedTaskId'].every(key => task[key] === undefined || compare(task[key], expected[key]))
+  })
+}
+
+/** 生成当前阶段允许的下一项写入计划。
+ * @param state 当前初始化状态。
+ */
+export function nextWrite(state) {
+  const draft = state.plan?.normalizedDraft
+  if (!draft || !state.statusReady || state.blocked || state.preview) return null
+  if (!state.teamId) return { tool: 'create', args: { name: draft.name, description: draft.description, approval: 'required' } }
+  const member = draft.members.find(value => !state.members.has(value.name))
+  if (member) return { tool: 'add_member', args: member, member }
+  const removedMembers = [...state.members.keys()].filter(name => !draft.members.some(member => member.name === name))
+  const edits = []
+  const updatedMembers = []
+  for (const desired of draft.members) {
+    const existing = state.members.get(desired.name)
+    if (compare(existing, desired)) continue
+    const { name, executionPrompt, ...fields } = desired
+    if (['provider','model','reasoning_effort','executionPrompt'].some(key => existing[key] !== undefined && desired[key] === undefined)) return { blocked: '取消已有路由或执行提示需放弃草案后重建' }
+    edits.push({ action: 'update_member', member_name: name, ...fields,
+      ...(executionPrompt === undefined ? {} : { execution_prompt: executionPrompt }),
+      ...(existing.tool_policy && !desired.tool_policy ? { tool_policy: '' } : {}) })
+    updatedMembers.push(desired)
+  }
+  const updates = []
+  for (const task of draft.tasks) {
+    const realId = state.ids.get(task.id)
+    if (!realId) return { tool: 'create_task', args: taskArguments(task, state.ids), localId: task.id }
+    const expected = taskArguments(task, state.ids)
+    const existing = state.tasks.get(task.id).args
+    if (existing.kind !== expected.kind || existing.reviewedTaskId !== expected.reviewedTaskId) return { blocked: '修改任务类型或审查对象需放弃草案后重建' }
+    const amendment = Object.fromEntries(amendmentFields.filter(key => key === 'objective'
+      ? !compare(existing[key], expected[key])
+      : !compare(existing[key] ?? [], expected[key] ?? [])).map(key => [key, expected[key] ?? []]))
+    if (Object.keys(amendment).length) {
+      if (!state.editReason) return { blocked: '质量合同修改需要用户提供修改原因' }
+      return { tool: 'amend_task', args: { task_id: realId, reason: state.editReason, ...amendment }, localId: task.id, expected: { ...existing, ...amendment } }
+    }
+    const change = Object.fromEntries(editableFields.filter(key => !compare(existing[key] ?? '', expected[key] ?? '')).map(key => [key, expected[key] ?? '']))
+    if (Object.keys(change).length) {
+      edits.push({ action: 'update_task', task_id: realId, ...change })
+      updates.push({ localId: task.id, realId, args: expected })
+    }
+  }
+  const removedTasks = [...state.tasks.keys()].filter(id => !draft.tasks.some(task => task.id === id)).reverse()
+  for (const id of removedTasks) edits.push({ action: 'remove_task', task_id: state.ids.get(id) })
+  for (const name of removedMembers) edits.push({ action: 'remove_member', member_name: name })
+  return edits.length ? { tool: 'edit_plan', args: { operations: edits }, updatedMembers, updates, removedTasks, removedMembers } : null
+}
+
+/** 将成功写入的公开工具回执计入当前版本。
+ * @param state 会话状态。
+ * @param operation 已授权操作。
+ * @param result 确认成功的工具结果。
+ */
+export function recordWrite(state, operation, result) {
+  state.statusReady = false
+  switch (operation.tool) {
+    case 'create':
+      if (result.phase !== 'staged' || typeof result.team_id !== 'string') return false
+      state.teamId = result.team_id
+      return true
+    case 'add_member':
+      if (result.member_name !== operation.member.name) return false
+      state.members.set(operation.member.name, operation.member)
+      return true
+    case 'create_task':
+      if (typeof result.task_id !== 'string' || [...state.ids.values()].includes(result.task_id)) return false
+      state.ids.set(operation.localId, result.task_id)
+      state.tasks.set(operation.localId, { realId: result.task_id, args: operation.args })
+      return true
+    case 'edit_plan':
+      for (const member of operation.updatedMembers) state.members.set(member.name, member)
+      for (const { localId, ...task } of operation.updates) state.tasks.set(localId, task)
+      for (const id of operation.removedTasks) { state.ids.delete(id); state.tasks.delete(id) }
+      for (const name of operation.removedMembers) state.members.delete(name)
+      return true
+    case 'amend_task':
+      state.tasks.get(operation.localId).args = operation.expected
+      return true
+    default:
+      return false
+  }
+}
