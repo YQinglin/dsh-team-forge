@@ -7,16 +7,41 @@ const compare = (a, b) => canonical(a) === canonical(b)
 const amendmentFields = ['objective', 'acceptance', 'verify', 'inScope', 'outOfScope']
 const editableFields = ['subject', 'description', 'assignee', 'dependencies']
 
-/** 核对写入参数。仅创建任务时，上游将省略的依赖列表默认为空数组。
+/** 按上游协议比较参数，仅返回字段名和修正提示，不回显参数内容。
  * @param tool 去掉上游前缀的工具名。
  * @param actual 宿主调用参数。
  * @param expected 已校验的操作参数。
  */
-export function matchesArguments(tool, actual, expected) {
-  if (tool === 'create_task' && actual && typeof actual === 'object' && !Array.isArray(actual)) {
-    return compare({ dependencies: [], ...actual }, expected)
+export function argumentIssues(tool, actual, expected) {
+  if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return ['args 应为 JSON 对象']
+  // 只有创建任务时，省略依赖才等价于无依赖。编辑时省略表示保留原值。
+  const input = tool === 'create_task' ? { dependencies: [], ...actual } : actual
+  const extra = Object.keys(input).filter(key => !Object.hasOwn(expected, key))
+  const missing = Object.keys(expected).filter(key => !Object.hasOwn(actual, key) && !compare(input[key], expected[key]))
+  const changed = Object.keys(expected).filter(key => Object.hasOwn(actual, key) && !compare(input[key], expected[key]))
+  const issues = []
+  const names = keys => keys.slice(0, 12).map(key => /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(key) ? key : '未知字段').join('、')
+  if (extra.length) issues.push('多余字段：' + names(extra))
+  if (missing.length) issues.push('缺少字段：' + names(missing))
+  if (changed.length) issues.push('值不一致：' + names(changed))
+  if (tool === 'create_task' && extra.some(key => ['id', 'evidence', 'verifyScriptIds'].includes(key))) {
+    issues.push('id、evidence、verifyScriptIds 仅用于内部草案，请移除')
   }
-  return compare(actual, expected)
+  if (changed.includes('description')) {
+    const text = value => typeof value === 'string' ? value.trim().replace(/\r\n?/g, '\n') : undefined
+    issues.push(text(actual.description) === text(expected.description)
+      ? '请保留 description 的首尾空白和换行格式' : '请原样复制 description，包括引号、换行和验收标准')
+  }
+  return issues
+}
+
+/** 校验授权操作，使用与错误反馈相同的参数规则。
+ * @param tool 上游工具短名。
+ * @param actual 实际参数。
+ * @param expected 计划参数。
+ */
+export function matchesArguments(tool, actual, expected) {
+  return argumentIssues(tool, actual, expected).length === 0
 }
 
 /** 核对公开快照和已确认写入的回执。

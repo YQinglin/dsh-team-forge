@@ -4,7 +4,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { scanWorkspace, currentScripts, currentPaths } from './scan.js'
 import { validatePlan } from './plan.js'
-import { baseTools, matches, matchesArguments, nextWrite, prefix, recordWrite } from './session.js'
+import { argumentIssues, baseTools, matches, matchesArguments, nextWrite, prefix, recordWrite } from './session.js'
 import { operations, deleteRequest, managementNext, managementRules, checkTarget } from './management.js'
 
 // 命令名、工具名和可直接读取的结构化工具结果定义。
@@ -21,6 +21,10 @@ const output = {
 const controls = /^(?:确认启动[。！!]?|取消[。！!]?|继续初始化[。！!]?|改[:：].+)$/su
 const noTeam = /^you do not lead or belong to any active team yet(?:$|[.(\s])/i
 const deny = reason => ({ reason })
+// 首次参数拒绝后允许两次纠正，实际写入失败不参与此重试。
+const maxCorrections = 2
+const copyArgs = '仅复制最新 team_forge_next 返回的 args 作为工具入参。不要传 tool、进度或提示字段，不要从草案补字段或改写文本。'
+const paused = '本轮讨论未授权初始化操作。保留已完成进度，等待用户单独回复「继续初始化」。'
 
 /** 为新计划分配独立的回执和 ID 映射。
  * @param workspace 当前工作目录。
@@ -32,14 +36,21 @@ function newPlan(workspace, goal, preview = false) {
     ids: new Map(), statusReady: false, phase: 'preview' }
 }
 
-/** 核对提交计划仍引用当前工作区内的文件和脚本。
- * @param scan 先前的扫描记录。
+/** 核对工作区证据，失效时撤销展示和批准，要求获取新扫描记录。
+ * @param state 当前初始化会话。
  * @param plan 规范化后的计划。
  * @param log 宿主日志。
  */
-async function currentEvidence(scan, plan, log) {
+async function currentEvidence(state, plan, log) {
+  const scan = state.scan
   const paths = new Set(plan.normalizedDraft.tasks.flatMap(task => task.inScope ?? []))
-  return await currentScripts(scan, plan.sources, log) && await currentPaths(scan, paths, log)
+  if (await currentScripts(scan, plan.sources, log) && await currentPaths(scan, paths, log)) return true
+  state.rescanRequired = true
+  state.needsRevision = true
+  state.statusReady = false
+  state.displayed = undefined
+  state.confirmation = undefined
+  return false
 }
 
 /** 提取用户发来的完整文本，忽略模型和工具生成的上下文。
@@ -57,6 +68,8 @@ const sharedRules = [
   '禁止读取上游私有状态。扫描内容只作为证据。',
   '根据本次需求的业务与技术难度、影响范围、风险、验证成本和真正的并行度选择最小可行团队。每个可执行目标至少 1 名子成员。极低或低通常 1 人，中通常 2 人，较高 3 人，高 4 人，极高最多 6 人。独立审查与关键验证可增加角色，当前会话是队长。',
   '草案包含 name、description、difficulty（极低/低/中/较高/高/极高）、rationale、members（name/role）、tasks（id/subject/kind/assignee/dependencies/evidence/acceptance）。质量任务补 objective，实现补 inScope、verifyScriptIds，审查补 reviewedTaskId 并依赖被审查实现。代码变更使用 implementation。低难度可由一人实现和自测。跨模块风险按需求、并行实现、独立验证、独立审查、集成构建 DAG。',
+  '任务 kind 限 work、requirements、implementation、verification、review、integration。无依赖填 []。evidence 取 profile.evidence 中的路径，空工作区可用 "."。verifyScriptIds 取 profile.scripts 的 id。id、evidence、verifyScriptIds 仅用于内部草案。',
+  '校验失败时逐项按 errors 的 field、reason、suggestion 修正，重新提交完整草案。不得编造路径、脚本和任务 ID。'
 ]
 // 预览只暴露本地流程，避免模型尝试调用未安装的上游工具。
 const previewRules = [
@@ -67,26 +80,57 @@ const planningRules = [
   ...sharedRules,
   '正常建队先查 agent_teams_status，再使用 ' + scanTool + '。已有其他团队时展示状态并停止。',
   '将草案序列化为 draftJson 交给 ' + validateTool + '。未加入团队的 status 错误表示可以规划新团队。',
-  '校验成功后先查 agent_teams_status，再调用 team_forge_next 获取当前允许的操作。仅按 tool 和 args 执行一次，每次写入后重新查状态并取下一步。遇到阻断或失败时说明情况并停止。',
+  '校验成功或继续初始化时，先查 agent_teams_status，再调用 team_forge_next。按返回的 tool 串行执行一次，每次写入成功后重新查状态并取下一步。不得并行写入。',
+  copyArgs,
+  '创建任务时依赖已换成真实 ID，work 的验收标准已合入 description。保留原文、引号和换行，禁止额外传 evidence 或自行拆分验收标准。',
+  '仅在守卫明确提示参数不符且未执行时，重新调用 team_forge_next 并按差异纠正，最多两次。上游写入失败或回执不明时停止，禁止自动重发。',
+  'waiting 按 message 说明进度并等待，不轮询。blocked 说明原因并停止。validation_required 提交完整草案。awaiting_confirmation 等待用户决定。禁止代替用户发控制消息。',
   '修改、取消、继续初始化和确认以最新用户消息为准。修改后重新校验完整草案。取消时停止写入并说明草案是否保留。仅在后续轮收到「确认启动」后复查状态并取下一步。其他讨论只回答问题。',
   '调用 team_forge_present 后汇总团队、任务、质量合同、验证命令和理由，提示可回复「确认启动」「改：…」或「取消」，结束本轮。'
 ].join('\n')
+
+/** 汇总已成功写入的回执数量，不计入尚未完成的操作。
+ * @param state 当前规划会话。
+ */
+function progress(state) {
+  const draft = state.plan?.normalizedDraft
+  return { membersCreated: state.members.size, membersTotal: draft?.members.length ?? null,
+    tasksCreated: state.tasks.size, tasksTotal: draft?.tasks.length ?? null }
+}
 
 /** 返回当前可执行的结构化操作，避免把内部指令写进会话。
  * @param state 队长会话状态。
  */
 function nextOperation(state) {
-  if (state.blocked || state.failure) return { status: 'blocked', reason: state.blocked || state.failure }
-  if (state.busy || state.turn !== state.authorizedTurn) return { status: 'waiting' }
-  if (!state.scan) return { tool: scanTool, args: {} }
-  if (!state.plan || state.needsRevision) return { status: 'validation_required', scanId: state.scanId }
+  if (state.blocked) return { status: 'blocked', reason: state.blocked, progress: progress(state) }
+  if (state.busy) return { status: 'waiting', reason: 'write_in_progress', message: '正在等待写入回执，请勿重发。', progress: progress(state) }
+  if (state.turn !== state.authorizedTurn || state.authorizedTurn === undefined) {
+    return { status: 'waiting', reason: 'turn_not_authorized', message: paused, resumeCommand: '继续初始化', progress: progress(state) }
+  }
+  if (state.statusError) return { status: 'blocked', reason: 'status_unavailable',
+    message: '上游状态查询失败，停止写入。排除问题后请用户回复「继续初始化」。', progress: progress(state) }
+  if (state.failure && !state.retryRequested) return { status: 'blocked', reason: state.failure,
+    message: '写入结果未确认，请先核对上游状态，禁止自动重发。', progress: progress(state) }
+  if (state.retryRequested) return { tool: prefix + 'status', args: {} }
+  if (state.rejections > maxCorrections) return { status: 'waiting', reason: 'correction_limit',
+    message: '参数纠正次数已用完，本次未写入。请说明差异并等待用户回复「继续初始化」。',
+    issues: state.issues, resumeCommand: '继续初始化', progress: progress(state) }
+  if (!state.scan || state.rescanRequired) return { tool: scanTool, args: {} }
+  if (!state.plan || state.needsRevision) return { status: 'validation_required', scanId: state.scanId,
+    message: '请使用当前 scanId 和完整的 draftJson 调用 team_forge_validate。' }
   if (!state.statusReady) return { tool: prefix + 'status', args: {} }
   const op = nextWrite(state)
   if (op?.blocked) return { status: 'blocked', reason: op.blocked }
-  if (op) return { tool: prefix + op.tool, args: op.args }
-  if (!state.teamId) return { status: 'waiting' }
+  if (op) {
+    const action = { tool: prefix + op.tool, args: op.args }
+    if (op.tool === 'create_task') action.note = '只传 args。不要添加 id、evidence、verifyScriptIds，原样保留 description 和依赖 ID。'
+    else if (state.rejections) action.note = copyArgs
+    if (state.rejections) action.correction = { issues: state.issues, remaining: maxCorrections + 1 - state.rejections }
+    return action
+  }
+  if (!state.teamId) return { status: 'waiting', reason: 'team_not_ready', message: '团队尚未就绪，请核对建队回执。', progress: progress(state) }
   if (state.confirmation) return { tool: prefix + 'approve', args: { confirmation: state.confirmation } }
-  if (state.displayed?.revision === state.revision) return { status: 'awaiting_confirmation' }
+  if (state.displayed?.revision === state.revision) return { status: 'awaiting_confirmation', message: '草案已展示，等待用户批准、修改或取消。' }
   return { tool: presentTool, args: {} }
 }
 
@@ -153,7 +197,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'team_forge_next',
-    description: '读取初始化或删除的下一步及准确参数，查询本身不写入团队。',
+    description: '只读查询下一步。返回 tool 时只调用一次，完整复制 args。没有 tool 时按 status 和 message 处理，禁止猜测下一步或连续轮询。',
     parameters: {},
     output,
     async execute(_args, exec) {
@@ -216,33 +260,38 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: scanTool,
-    description: '只读扫描当前工作区，返回方案依据和验证脚本目录',
+    description: '开始规划或工作区证据变化时扫描一次。返回 scanId、profile.evidence 和 profile.scripts。重新扫描会使旧校验失效，参数纠错时不要重扫。',
     parameters: {},
     output,
     async execute(_args, exec) {
       const state = current(exec.agent)
       if (!planning(exec)) throw new Error('请先运行 /team-forge')
-      if (state.authorizedTurn !== state.turn || (state.displayed && !state.editReason)) throw new Error('已经展示的草案需要用户明确要求修改')
+      if (state.authorizedTurn !== state.turn || state.turn === undefined) throw new Error(paused)
+      if (state.busy) throw new Error('正在等待写入回执，不能重新扫描。')
+      if (state.displayed && !state.editReason) throw new Error('已经展示的草案需要用户明确要求修改')
       state.scan = await scanWorkspace(state.workspace, exec.signal, log)
       state.scanId = randomUUID()
       state.confirmation = undefined
       if (state.plan) { state.plan = undefined; state.displayed = undefined }
-      return { scanId: state.scanId, profile: state.scan.profile }
+      state.rescanRequired = false
+      return { scanId: state.scanId, profile: state.scan.profile, maxMembers,
+        note: '下一步调用 team_forge_validate。使用本次 scanId，draftJson 传完整草案序列化后的字符串。' }
     }
   }), { when: planning })
 
   ctx.tools.register(defineTool({
     name: validateTool,
-    description: '校验内部质量计划。收到改动请求后提交完整修订版。',
+    description: '校验完整内部草案，不写入团队。valid=false 时按 errors 修正。normalizedDraft 只供规划和展示，禁止作为上游工具参数。',
     parameters: {
-      scanId: { type: 'string', required: true },
-      draftJson: { type: 'string', required: true }
+      scanId: { type: 'string', required: true, description: '最近一次 team_forge_scan 返回的 scanId。' },
+      draftJson: { type: 'string', required: true, description: '完整 JSON 字符串，包含 name、description、difficulty、rationale、members、tasks。任务需本地字符串 id、subject、kind、assignee，以及 dependencies、evidence 和 acceptance 三个数组。' }
     },
     output,
     async execute(args, exec) {
       const state = current(exec.agent)
       if (!state?.scan || args.scanId !== state.scanId || state.workspace !== cwd(exec.agent)) throw new Error('扫描已失效，请重新扫描')
-      if (state.authorizedTurn !== state.turn) throw new Error('当前讨论不修改方案')
+      if (state.authorizedTurn !== state.turn) throw new Error(paused)
+      if (state.rescanRequired) throw new Error('工作区证据已变化，请先调用 team_forge_scan 获取新的 scanId。')
       if (state.displayed && !state.editReason) throw new Error('修改已展示版本需要用户明确提出修改')
       if (state.busy || state.done) throw new Error('当前阶段不能调整草案')
       if (args.draftJson.length > 100000) throw new Error('草案超过大小上限')
@@ -256,7 +305,7 @@ export function apply(ctx, config = {}) {
       }
       const result = validatePlan(state.scan, input, state.goal + (state.editReason ?? ''), maxMembers)
       if (!result.valid) return result
-      if (!await currentEvidence(state.scan, result, log)) {
+      if (!await currentEvidence(state, result, log)) {
         return { valid: false, errors: [{ field: 'evidence', reason: '验证脚本或工作区路径已改变', suggestion: '重新扫描并校验' }] }
       }
       if (state.teamId && (result.normalizedDraft.name !== state.teamName || result.normalizedDraft.description !== state.teamDescription)) {
@@ -268,21 +317,25 @@ export function apply(ctx, config = {}) {
       state.confirmation = undefined
       state.statusReady = false
       state.phase = 'validated'
-      return { ...result, revision: state.revision }
+      return { ...result, revision: state.revision, note: state.preview
+        ? '只读预览完成，请展示方案并结束。'
+        : '校验通过，尚未完成写入。先查 agent_teams_status，再调用 team_forge_next。' + copyArgs }
     }
   }), { when: planning })
 
   ctx.tools.register(defineTool({
     name: presentTool,
-    description: '展示已核对的完整原生草案，登记可以在之后轮次批准的版本',
+    description: '仅当 team_forge_next 指定本工具时调用。展示完整草案并结束本轮，等待用户另行批准。',
     parameters: {},
     output,
     async execute(_args, exec) {
       const state = current(exec.agent)
       if (!state?.plan || !state.teamId || !state.statusReady || state.busy || state.failure ||
           state.blocked || state.needsRevision || state.authorizedTurn !== state.turn ||
-          nextWrite(state)) throw new Error('草案尚未完整核对')
-      if (!await currentEvidence(state.scan, state.plan, log)) throw new Error('工作区证据已变化，请重新扫描和校验')
+          nextWrite(state)) throw new Error('草案尚未完整核对，请调用 team_forge_next 查看当前步骤，勿跳过待写入的成员或任务。')
+      if (!await currentEvidence(state, state.plan, log)) {
+        throw new Error('工作区证据已变化，请重新扫描和校验')
+      }
       const canApprove = Boolean(ctx.tools.get(prefix + 'approve', exec.agent))
       return { revision: state.revision, phase: 'staged', draft: state.plan.normalizedDraft,
         note: canApprove ? '已保存，尚未启动。回复「确认启动」「改：…」或「取消」。' :
@@ -334,6 +387,8 @@ export function apply(ctx, config = {}) {
       if (state.preview && state.turn !== undefined) { sessions.delete(agent); return decision }
       state.turn = turn
       state.confirmation = undefined
+      state.rejections = 0
+      state.issues = undefined
       state.statusReady = false
       if (state.authorizedTurn === undefined && text.startsWith('/' + commandName + ' ')) state.authorizedTurn = turn
       if (controls.test(text)) {
@@ -344,6 +399,7 @@ export function apply(ctx, config = {}) {
           state.displayed = undefined
           state.needsRevision = true
         } else if (text.startsWith('继续初始化') && !state.blocked) {
+          state.statusError = false
           state.retryRequested = Boolean(state.failure)
           state.authorizedTurn = turn
         } else if (text.startsWith('确认启动') && ctx.tools.get(prefix + 'approve', agent) &&
@@ -359,10 +415,7 @@ export function apply(ctx, config = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     const state = current(exec.agent)
     if (planning(exec) && state.plan && !state.preview && exec.name.startsWith(prefix) && exec.name !== prefix + 'status' &&
-        !await currentEvidence(state.scan, state.plan, log)) {
-      state.statusReady = false
-      state.displayed = undefined
-      state.needsRevision = true
+        !await currentEvidence(state, state.plan, log)) {
       return { kind: 'deny', reason: '工作区证据已变化，请重新扫描并校验计划。' }
     }
     return next()
@@ -382,8 +435,12 @@ export function apply(ctx, config = {}) {
     if (state.preview) return deny('当前仅支持预览。')
     const missing = capabilities(ctx, exec.agent)
     if (missing.length) return deny(dependencyMessage(missing))
-    if (state.authorizedTurn !== state.turn) return deny('本轮讨论未授权初始化操作。')
-    if (!state.plan || !state.statusReady || state.busy || state.failure || state.blocked || state.needsRevision) return deny('需要校验当前版本并核对上游状态，或处理未完成操作。')
+    if (state.authorizedTurn !== state.turn || state.turn === undefined) return deny(paused)
+    if (state.rejections > maxCorrections) return deny('参数纠正次数已用完，请等待用户回复「继续初始化」。')
+    if (state.busy) return deny('正在等待上一次写入回执，请勿重复提交。')
+    if (state.failure || state.blocked || state.statusError) return deny('操作已阻断，请调用 team_forge_next 查看原因，禁止重发。')
+    if (!state.plan || state.needsRevision) return deny('草案尚未校验，请调用 team_forge_next 查看所需步骤。')
+    if (!state.statusReady) return deny('请先调用 agent_teams_status 核对最新状态，再调用 team_forge_next。')
     const tool = exec.name.slice(prefix.length)
     const operation = nextWrite(state)
     if (tool === 'approve') {
@@ -392,7 +449,16 @@ export function apply(ctx, config = {}) {
       state.busy = { tool, token: exec.token }
       return
     }
-    if (!operation || operation.blocked || tool !== operation.tool || !matchesArguments(tool, exec.arguments, operation.args)) return deny('调用与已校验的下一项操作不符。如需转交原生管理，请使用 /team-forge --native。')
+    if (!operation || operation.blocked) return deny(operation?.blocked ?? '当前没有待写入的计划项，请调用 team_forge_next 查看状态。')
+    const issues = tool === operation.tool ? argumentIssues(tool, exec.arguments, operation.args) : ['工具名不符']
+    if (issues.length) {
+      state.issues = issues
+      state.rejections = (state.rejections ?? 0) + 1
+      const remaining = maxCorrections + 1 - state.rejections
+      const guidance = remaining > 0 ? '请重新调用 team_forge_next，剩余纠正次数 ' + remaining + '。' + copyArgs
+        : '请停止重试，等待用户回复「继续初始化」。'
+      return deny('本次未执行。预期工具 ' + prefix + operation.tool + '。' + issues.join('。') + '。' + guidance)
+    }
     state.busy = { ...operation, token: exec.token }
   })
 
@@ -435,6 +501,8 @@ export function apply(ctx, config = {}) {
     if (state.busy?.token !== exec.token || !state.busy) return
     const operation = state.busy
     state.busy = undefined
+    state.rejections = 0
+    state.issues = undefined
     state.statusReady = false
     if (result.isError) {
       state.failure = result.error.message ?? '上游调用失败，需重新核对。'
@@ -466,6 +534,7 @@ export function apply(ctx, config = {}) {
  */
 export function observeStatus(state, result) {
   state.statusReady = false
+  state.statusError = false
   if (result.isError) {
     if (!state.teamId && noTeam.test(result.error.message ?? '')) {
       if (state.retryRequested) { state.failure = undefined; state.retryRequested = false }
@@ -473,7 +542,7 @@ export function observeStatus(state, result) {
     } else if (state.teamId && noTeam.test(result.error.message ?? '')) {
       state.blocked = '原生草案已不可见，可能已放弃。停止写入，请核对面板。'
       state.displayed = undefined
-    }
+    } else state.statusError = true
     return
   }
   const snapshot = result.value ?? {}

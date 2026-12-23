@@ -44,7 +44,7 @@ export function checkTarget(op, snapshot) {
  */
 export function managementNext(op) {
   if (op.error) return { status: 'blocked', reason: op.error }
-  if (op.pending) return { status: 'waiting' }
+  if (op.pending) return { status: 'waiting', reason: 'archive_in_progress', message: '正在等待归档回执，请勿重复删除。' }
   if (!op.checked) return { tool: prefix + 'status', args: {} }
   if (op.confirmed) return { tool: prefix + 'delete', args: {} }
   return {

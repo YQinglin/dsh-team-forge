@@ -39,6 +39,12 @@ The current session leads the team. Agent Teams saves a staged draft with at lea
 | `继续初始化` | Check upstream state and resume. If the records disagree, inspect the native panel. |
 | `取消` | Exit planning and return control to Agent Teams, keeping the saved draft. |
 
+## Resume planning
+
+An unrelated message pauses writes. Reply with `继续初始化` to check upstream status and resume from confirmed progress. Avoid resubmitting pending writes. Check the native panel if a write fails or the receipt is unclear.
+
+Keep `id`, `evidence` and `verifyScriptIds` in the internal draft. Pass only the latest `team_forge_next.args` to the specified tool, preserving the description and resolved dependency IDs. If the guard explicitly reports that no write ran, use the field differences to fetch fresh arguments and correct the call up to twice. Then wait for the user to resume.
+
 ## Use native Agent Teams tools
 
 | Command | Effect |

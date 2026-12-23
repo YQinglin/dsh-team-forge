@@ -7,7 +7,7 @@ import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { currentScripts, scanWorkspace } from '../src/scan.js'
 import { validatePlan, taskArguments } from '../src/plan.js'
-import { matches, matchesArguments, nextWrite, recordWrite } from '../src/session.js'
+import { argumentIssues, matches, matchesArguments, nextWrite, recordWrite } from '../src/session.js'
 import { checkTarget, managementNext, operations } from '../src/management.js'
 
 const log = { debug() {}, warn() {} }
@@ -82,6 +82,21 @@ test('创建任务仅允许省略空依赖，保留其他参数与真实依赖�
   assert(!matchesArguments('create_task', args, dependent))
   assert(matchesArguments('create_task', dependent, dependent))
   assert(!matchesArguments('edit_plan', args, expected))
+})
+
+test('参数提示区分多余、缺少、内容和格式差异，不回显字段值', () => {
+  const expected = { description: '原文\n验收标准', dependencies: ['real-id'], assignee: 'dev' }
+  const actual = { description: '错误原文', evidence: ['私有路径'], assignee: 'dev' }
+  const message = argumentIssues('create_task', actual, expected).join('。')
+  assert.match(message, /多余字段：evidence/)
+  assert.match(message, /缺少字段：dependencies/)
+  assert.match(message, /值不一致：description/)
+  assert.doesNotMatch(message, /错误原文|私有路径|real-id/)
+  const formatted = { ...expected, description: ' 原文\r\n验收标准 ' }
+  assert.match(argumentIssues('create_task', formatted, expected).join('。'), /首尾空白和换行/)
+  assert(!matchesArguments('create_task', formatted, expected))
+  assert(!matchesArguments('delete', null, {}))
+  assert(!matchesArguments('approve', { confirmation: '确认启动 ' }, { confirmation: '确认启动' }))
 })
 
 test('按依赖换真实 ID，核对草案回执及后续修改', async t => {
@@ -228,6 +243,8 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   assert.equal(queued.content[0].text, '/team-forge 实现指定需求')
   const rules = section.text({ scope: agent })
   assert.match(rules, /team_forge_scan/)
+  assert.match(rules, /禁止额外传 evidence/)
+  assert.match(rules, /最多两次/)
   assert.doesNotMatch(rules, /实现指定需求|statusReady/)
   assert.equal(section.text({ agent: { ...agent } }), '')
   const { renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
@@ -259,6 +276,11 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   const { dependencies, ...withoutDependencies } = args
   assert.deepEqual(dependencies, [])
   const exec = { agent, name: tool, arguments: withoutDependencies }
+  assert.match(guard({ ...exec, arguments: { ...withoutDependencies, evidence: ['src'] } }).reason, /多余字段：evidence/)
+  const corrected = await next()
+  assert.equal(corrected.correction.remaining, 2)
+  assert.deepEqual(corrected.args, args)
+  assert(!Object.hasOwn(corrected.args, 'evidence'))
   assert.deepEqual(await handlers.get('tools/pre-execute')(exec, async () => ({ kind: 'allow' })), { kind: 'allow' })
   write('create_task', withoutDependencies, { task_id: 'real-id' })
   snapshot.tasks.push({ ...args, id: 'real-id', status: 'pending' })
@@ -355,6 +377,7 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   await writeFile(join(dir, 'package.json'), '{}')
   const pre = name => handlers.get('tools/pre-execute')({ agent, name }, async () => ({ kind: 'allow' }))
   assert.equal((await pre('agent_teams_add_member')).kind, 'deny')
+  assert.deepEqual(await next(), { tool: 'team_forge_scan', args: {} })
   await say(15, '删除团队')
   status()
   assert.equal((await next()).team.phase, 'staged')
@@ -365,4 +388,60 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   native()
   assert.equal(section.text({ agent }), '')
   assert.equal(run('重新建队').kind, 'success')
+
+  await t.test('连续误传内部字段后暂停，中断后核对状态续建，写入异常不重发', async () => {
+    await step(17, [queued])
+    const fresh = await execute('team_forge_scan', {})
+    const work = { ...one, tasks: [{ id: 'a', subject: '检查文档', kind: 'work', assignee: 'dev',
+      description: '检查“规范”', dependencies: [], evidence: ['src'], acceptance: ['列出问题'] }] }
+    const valid = await execute('team_forge_validate', { scanId: fresh.scanId, draftJson: JSON.stringify(work) })
+    assert(valid.valid)
+    assert.match(valid.note, /agent_teams_status/)
+    emit('agent_teams_status', { isError: true, error: { message: 'you do not lead or belong to any active team yet' } })
+    write('create', (await next()).args, { team_id: one.name, phase: 'staged' })
+    snapshot.tasks = []
+    snapshot.members = []
+    status()
+    write('add_member', one.members[0], { member_name: 'dev' })
+    snapshot.members.push(one.members[0])
+    status()
+    const task = await next()
+    assert.match(task.args.description, /验收标准/)
+    const call = { agent, name: task.tool, arguments: task.args, token: {} }
+    const wrong = { ...call, arguments: { ...task.args, evidence: ['src'], description: '检查规范' } }
+    for (const remaining of [2, 1]) {
+      assert.match(guard(wrong).reason, /本次未执行.*evidence.*description/)
+      const retry = await next()
+      assert.equal(retry.correction.remaining, remaining)
+      assert.deepEqual(retry.args, task.args)
+      status()
+    }
+    assert.match(guard(wrong).reason, /停止重试/)
+    assert.equal((await next()).reason, 'correction_limit')
+    assert(guard(call))
+    await say(18, '现在进度如何？')
+    const waiting = await next()
+    assert.equal(waiting.reason, 'turn_not_authorized')
+    assert.equal(waiting.resumeCommand, '继续初始化')
+    assert.deepEqual(waiting.progress, { membersCreated: 1, membersTotal: 1, tasksCreated: 0, tasksTotal: 1 })
+    assert.match(guard(call).reason, /继续初始化/)
+    await say(19, '继续初始化')
+    assert.equal((await next()).tool, 'agent_teams_status')
+    emit('agent_teams_status', { isError: true, error: { message: 'timeout' } })
+    assert.equal((await next()).reason, 'status_unavailable')
+    await say(20, '继续初始化')
+    status()
+    assert.deepEqual(await next(), task)
+    assert.equal(guard(call), undefined)
+    assert.equal((await next()).reason, 'write_in_progress')
+    emit(call.name, { isError: true, error: { message: 'timeout' } }, call.token)
+    assert.equal((await next()).status, 'blocked')
+    assert(guard(call))
+    await say(21, '继续初始化')
+    assert.equal((await next()).tool, 'agent_teams_status')
+    snapshot.tasks.push({ ...task.args, id: 'unknown', status: 'pending' })
+    status()
+    assert.equal((await next()).status, 'blocked')
+    assert(guard(call))
+  })
 })
