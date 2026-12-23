@@ -39,6 +39,15 @@ The current session leads the team. Agent Teams saves a staged draft with at lea
 | `继续初始化` | Check upstream state and resume. If the records disagree, inspect the native panel. |
 | `取消` | Exit planning and return control to Agent Teams, keeping the saved draft. |
 
+## Starting with a requirements document
+
+Run `/team-forge Implement PRD.md` even if the workspace has no scripts. Each implementation task declares its write scope and the commands to run once the work is ready. TeamForge does not run them during planning.
+
+- Prefer scanned `verifyScriptIds` such as `["package.json#test:unit"]`. The scanner also detects .NET projects and solutions.
+- When no suitable script exists, use `verify` with commands such as `["dotnet build"]` or `["pnpm --dir frontend run build"]`. Schedule `dotnet test` after the test project exists. Recognized commands supplied only in the ID field are checked as commands with a warning.
+- Planned commands support common .NET, npm, pnpm, Yarn, pytest, Go, Cargo and Maven workflows. Use one command per entry and simple relative paths. Custom flags and shell chains are unsupported.
+- Cite `PRD.md` or `.` as evidence for a new module. End directory scopes with a slash, as in `src/api/`. Include requirements in the implementation dependency chain when present. Split overlapping writes or depend directly on the earlier implementation.
+
 ## Resume planning
 
 An unrelated message pauses writes. Reply with `继续初始化` to check upstream status and resume from confirmed progress. Avoid resubmitting pending writes. Check the native panel if a write fails or the receipt is unclear.
@@ -63,7 +72,7 @@ During initialization TeamForge checks writes against the validated plan. After 
 
 If team creation is unavailable, check that both plugins are enabled in the same environment. Check tool permissions and approval options, then start a new session. The reference setup uses DSH Desktop `0.15.1`, Harness `0.2.3-alpha.4` and Agent Teams `0.1.34`.
 
-Run `npm test`. Set `DSH_MODULE_ROOT` to the DSH installation's `node_modules` directory for the additional host integration test with simulated upstream tools.
+Run `npm test`. Set `DSH_MODULE_ROOT` to the DSH installation's `node_modules` directory for the additional host integration test with simulated upstream tools. Set `AGENT_TEAMS_ROOT` to the installed Agent Teams package directory to test its task creation and completion rules directly.
 
 ## Acknowledgments
 

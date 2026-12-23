@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, symlink, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { currentScripts, scanWorkspace } from '../src/scan.js'
+import { invalidPath, currentScripts, scanWorkspace } from '../src/scan.js'
 import { validatePlan, taskArguments } from '../src/plan.js'
 import { argumentIssues, matches, matchesArguments, nextWrite, recordWrite } from '../src/session.js'
 import { checkTarget, managementNext, operations } from '../src/management.js'
@@ -126,10 +126,27 @@ test('按依赖换真实 ID，核对草案回执及后续修改', async t => {
   }
   assert(matches(state, snapshot))
   assert(!matches(state, { ...snapshot, phase: 'running' }))
+  assert(!matches(state, { ...snapshot, tasks: Array(2).fill(snapshot.tasks[0]) }))
+  assert(!matches(state, { ...snapshot, members: Array(2).fill(snapshot.members[0]) }))
+  assert(!matches(state, { ...snapshot, viewer: 'dev' }))
   const changed = draft()
   changed.tasks[0].subject = '检查回归'
   state.plan = validatePlan(scan, changed, '需求', 6)
-  assert.equal(nextWrite(state).tool, 'edit_plan')
+  const edit = nextWrite(state)
+  assert.equal(edit.tool, 'edit_plan')
+  assert(!recordWrite(state, edit, { status: 'staged', team_id: 'other' }))
+  assert(recordWrite(state, edit, { status: 'staged', team_id: 'feature' }))
+  state.statusReady = true
+  assert.equal(nextWrite(state), null)
+  changed.tasks[1].verify = ['node --test']
+  state.plan = validatePlan(scan, changed, '需求', 6)
+  state.editReason = '补验证'
+  const amend = nextWrite(state)
+  assert.equal(amend.tool, 'amend_task')
+  assert(!recordWrite(state, amend, { task_id: 'task-002', status: 'pending' }))
+  assert(recordWrite(state, amend, { task_id: 'task-001', status: 'pending' }))
+  state.statusReady = true
+  assert.equal(nextWrite(state), null)
 })
 
 test('高难度需求保留完整质量链，各实现独立审查并汇合到集成', async t => {
@@ -174,6 +191,125 @@ test('归档只允许队长确认同一团队，拦截身份、阶段和数量�
     checkTarget(op, { ...snapshot, ...change })
     assert.equal(managementNext(op).status, 'blocked')
   }
+})
+
+function greenfield(evidence = ['PRD.md']) {
+  const task = (id, kind, assignee, dependencies, fields) => ({
+    id, subject: id, kind, assignee, dependencies, objective: id, acceptance: ['符合需求'], evidence, ...fields
+  })
+  return {
+    name: 'slotbook', description: '按需求实现预约', difficulty: '高', rationale: '并行开发并独立审查',
+    members: ['backend', 'frontend', 'verify', 'reviewer'].map(name => ({ name, role: name })),
+    tasks: [
+      task('req', 'requirements', 'reviewer', []),
+      task('api', 'implementation', 'backend', ['req'], { inScope: ['src/api/', 'App.slnx'], verify: ['dotnet build'] }),
+      task('ui', 'implementation', 'frontend', ['req'], { inScope: ['frontend/**'], verify: ['pnpm --dir frontend run build'] }),
+      task('tests', 'implementation', 'verify', ['api', 'ui'], { inScope: ['tests/', 'README.md', 'run.ps1', 'run.sh'], verify: ['dotnet test'] }),
+      task('check', 'verification', 'verify', ['tests'], { verify: ['dotnet test'] }),
+      ...['api', 'ui', 'tests'].map(id => task('review-' + id, 'review', 'reviewer', [id, 'check'], { reviewedTaskId: id })),
+      task('final', 'integration', 'verify', ['review-api', 'review-ui', 'review-tests'], { verify: ['dotnet test'] })
+    ]
+  }
+}
+
+test('空目录与仅含需求文档的工作区均可规划四人团队，不执行命令', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'forge-empty-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  for (const evidence of [['.'], ['PRD.md']]) {
+    if (evidence[0] !== '.') await writeFile(join(dir, 'PRD.md'), '需求')
+    const scan = await scanWorkspace(dir, signal, log)
+    const result = validatePlan(scan, greenfield(evidence), '按需求实现', 6)
+    assert(result.valid, JSON.stringify(result.errors))
+    assert.deepEqual(result.sources, [])
+    assert.deepEqual(result.verificationPaths, ['frontend'])
+    assert.match(result.warnings.join(' '), /尚未执行/)
+    assert.deepEqual(result.normalizedDraft.tasks[2].inScope, ['frontend/'])
+    assert.deepEqual(result.normalizedDraft.parallelism, { initial: 1, peakEstimate: 2 })
+    const legacy = greenfield(evidence)
+    for (const [index, command] of [[1, 'dotnet build'], [2, 'pnpm run build']]) {
+      delete legacy.tasks[index].verify
+      legacy.tasks[index].verifyScriptIds = [command]
+    }
+    const fixed = validatePlan(scan, legacy, '目标', 6)
+    assert(fixed.valid)
+    assert.match(fixed.warnings.join(' '), /已按 verify 校验/)
+    assert.deepEqual(fixed.normalizedDraft.tasks[1].verify, ['dotnet build'])
+    assert.deepEqual(fixed.normalizedDraft.tasks[2].verify, ['pnpm run build'])
+    legacy.tasks[1].verifyScriptIds = ['dotnet build && echo x']
+    assert(!validatePlan(scan, legacy, '目标', 6).valid)
+    assert.deepEqual(await readdir(dir), evidence[0] === '.' ? [] : evidence)
+  }
+})
+
+test('新增模块保留链接和文件父级检查，识别 .NET 项目及带冒号的脚本', async t => {
+  const { dir } = await fixture(t)
+  await writeFile(join(dir, 'src', 'App.csproj'), '<Project/>')
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { 'test:unit': 'node --test' } }))
+  await symlink(join(dir, 'src'), join(dir, 'alias'), 'junction')
+  const scan = await scanWorkspace(dir, signal, log)
+  assert.equal(await invalidPath(scan, ['alias/new.cs'], log), 'alias/new.cs')
+  assert.equal(await invalidPath(scan, ['src/old.js/foo'], log), 'src/old.js/foo')
+  assert.equal(await invalidPath(scan, ['new/api/new.cs'], log), undefined)
+  const plan = draft()
+  Object.assign(plan.tasks[1], { verifyScriptIds: ['src/App.csproj#build', 'package.json#test:unit'],
+    verify: ['npm run test:unit', 'dotnet test'], inScope: ['src'] })
+  const result = validatePlan(scan, plan, '目标', 6)
+  assert(result.valid, JSON.stringify(result.errors))
+  assert.deepEqual(result.normalizedDraft.tasks[0].verify, ['dotnet build src/App.csproj', 'npm run test:unit', 'dotnet test'])
+  assert.deepEqual(result.normalizedDraft.tasks[0].inScope, ['src/'])
+  await writeFile(join(dir, 'src', 'App.csproj'), '<Project />')
+  assert(!await currentScripts(scan, result.sources, log))
+})
+
+test('阻止伪造脚本、危险命令、范围冲突和不完整的依赖，返回可修正字段', async t => {
+  const { scan } = await fixture(t)
+  const check = (patch, field) => {
+    const plan = greenfield(['.'])
+    Object.assign(plan.tasks[2], patch)
+    const result = validatePlan(scan, plan, '目标', 6)
+    assert(!result.valid)
+    assert(result.errors.some(error => error.field === field && error.suggestion), JSON.stringify(result.errors))
+  }
+  for (const command of ['dotnet test && echo x', 'pnpm --dir ../x run build', 'dotnet build --help', 'pytest /root', 'npm run test;echo', 'python -m pytest\nwhoami', 'npm run $(echo)', 'pnpm run build | more']) check({ verify: [command] }, 'verify')
+  check({ verifyScriptIds: ['dotnet build'] }, 'verifyScriptIds')
+  check({ verify: [] }, 'verify')
+  check({ dependencies: [] }, 'dependencies')
+  for (const path of ['src/api/new.cs', '.agent-teams/a', '.git/config', '.env.local', '../outside', 'package.json/other']) check({ inScope: [path] }, 'inScope')
+  check({ outOfScope: ['frontend/'] }, 'outOfScope')
+  check({ id: 1 }, 'id')
+  const plan = greenfield(['.'])
+  plan.members[0].name = 23
+  assert(!validatePlan(scan, plan, '目标', 6).valid)
+  const serial = greenfield(['.'])
+  Object.assign(serial.tasks[2], { inScope: ['src/api/wwwroot/'], dependencies: ['api'] })
+  assert(validatePlan(scan, serial, '目标', 6).valid)
+})
+
+const upstreamRoot = process.env.AGENT_TEAMS_ROOT
+test('用真实 Agent Teams 质量门禁逐项核对建队参数和完成验收', { skip: !upstreamRoot }, async t => {
+  const { validateCreateTask, evaluateQualityCompletion } = await import(pathToFileURL(join(upstreamRoot, 'lib', 'quality-gates.js')))
+  const { scan } = await fixture(t)
+  const plan = validatePlan(scan, greenfield(['.']), '目标', 6)
+  const team = { tasks: [] }
+  const ids = new Map()
+  for (const task of plan.normalizedDraft.tasks) {
+    const args = taskArguments(task, ids)
+    const result = validateCreateTask(team, args)
+    assert(result.ok, result.error)
+    const id = 't' + (team.tasks.length + 1)
+    team.tasks.push({ ...result.task, id, status: 'pending' })
+    ids.set(task.id, id)
+    if (task.kind === 'implementation') {
+      const running = { ...result.task, id, status: 'in_progress' }
+      const update = { status: 'completed', changedPaths: [task.inScope[0] + 'file.txt'],
+        acceptanceResults: task.acceptance.map(criterion => ({ criterion, status: 'passed' })) }
+      assert(!evaluateQualityCompletion(running, update).ok)
+      update.commandsRun = task.verify.map(command => ({ command, status: 'passed' }))
+      const completion = evaluateQualityCompletion(running, update)
+      assert(completion.ok, completion.error)
+    }
+  }
+  assert.equal(team.tasks.length, 9)
 })
 
 const runtimeRoot = process.env.DSH_MODULE_ROOT
@@ -443,5 +579,69 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
     status()
     assert.equal((await next()).status, 'blocked')
     assert(guard(call))
+  })
+
+  await t.test('仅有 PRD 时修正无效草案，按下一步暂存全部任务并批准', async () => {
+    run('--native')
+    const folder = await mkdtemp(join(tmpdir(), 'forge-prd-'))
+    t.after(() => rm(folder, { recursive: true, force: true }))
+    agent.session.header.cwd = folder
+    await writeFile(join(folder, 'PRD.md'), '预约系统')
+    assert.equal(run('按照 PRD.md 开发').kind, 'success')
+    await step(22, [queued])
+    const empty = () => emit('agent_teams_status', { isError: true, error: { message: 'you do not lead or belong to any active team yet' } })
+    empty()
+    const scanned = await execute('team_forge_scan', {})
+    assert.match(scanned.verification, /未发现脚本.*verify/)
+    const validate = plan => execute('team_forge_validate', { scanId: scanned.scanId, draftJson: JSON.stringify(plan) })
+    const badPath = greenfield()
+    badPath.tasks[1].verify = ['pnpm --dir PRD.md/subdir run build']
+    const pathResult = await validate(badPath)
+    assert.equal(pathResult.errors[0].field, 'verify')
+    assert.match(pathResult.errors[0].reason, /PRD.md\/subdir/)
+    const plan = greenfield()
+    assert((await validate(plan)).valid)
+    empty()
+    const wrong = greenfield()
+    wrong.tasks[1].verifyScriptIds = ['dotnet build']
+    const invalid = await validate(wrong)
+    assert.match(invalid.errors[0].suggestion, /verify 字符串数组/)
+    empty()
+    assert.equal((await next()).status, 'validation_required')
+    assert(guard({ agent, name: 'agent_teams_create', arguments: { name: plan.name, description: plan.description, approval: 'required' } }))
+    assert((await validate(plan)).valid)
+    empty()
+    Object.assign(snapshot, { team_id: plan.name, team_name: plan.name, description: plan.description, members: [], tasks: [], phase: 'staged' })
+    const dispatch = async (name, value) => {
+      const action = await next()
+      assert.equal(action.tool, 'agent_teams_' + name)
+      assert.equal((await pre(action.tool)).kind, 'allow')
+      write(name, action.args, value)
+      return action.args
+    }
+    await dispatch('create', { team_id: plan.name, phase: 'staged' })
+    status()
+    for (const member of plan.members) {
+      snapshot.members.push(await dispatch('add_member', { member_name: member.name }))
+      status()
+    }
+    for (let index = 0; index < plan.tasks.length; index++) {
+      const id = 't' + (index + 1)
+      const args = await dispatch('create_task', { task_id: id })
+      assert(!('evidence' in args || 'verifyScriptIds' in args || 'verificationPaths' in args))
+      if (args.kind === 'implementation') assert(args.verify.length)
+      const { subject, kind, dependencies, assignee } = args
+      snapshot.tasks.push({ id, subject, kind, dependencies, assignee, status: 'pending' })
+      status()
+    }
+    assert.equal((await next()).tool, 'team_forge_present')
+    const shown = await execute('team_forge_present', {})
+    assert.match(shown.warnings.join(' '), /尚未执行/)
+    assert.equal((await next()).status, 'awaiting_confirmation')
+    await say(23, '确认启动')
+    status()
+    await dispatch('approve', { team_id: plan.name, status: 'running' })
+    native()
+    assert.deepEqual(await readdir(folder), ['PRD.md'])
   })
 })

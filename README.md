@@ -42,6 +42,19 @@ TeamForge 负责规划，Agent Teams 负责保存草案、运行成员、调度�
 | `继续初始化` | 核对上游状态后继续。若回执不一致，请先核对原生面板 |
 | `取消` | 退出初始化，保留已保存的草案，交还 Agent Teams 管理 |
 
+## 从空仓库开始
+
+```text
+/team-forge 按 PRD.md 开发预约系统
+```
+
+只有需求文档也能建队。实现任务需声明写入范围和完成时要运行的验证命令。TeamForge 只规划命令，执行结果由 Agent Teams 在任务完成时核对。
+
+- 已有项目优先引用扫描返回的 `verifyScriptIds`，例如 `["package.json#test:unit"]`。扫描也识别 .NET 项目和解决方案的构建与测试入口。
+- 没有适用脚本时，使用 `verify` 声明命令。后端可用 `["dotnet build"]`，前端可用 `["pnpm --dir frontend run build"]`。等测试项目建好后，再由相应任务运行 `dotnet test`。若仅在 `verifyScriptIds` 中误填了可识别的命令，插件会提示并按 `verify` 校验。
+- 计划命令支持常见的 .NET、npm、pnpm、Yarn、pytest、Go、Cargo、Maven 等验证入口。每项只写一条命令，使用普通相对路径。自定义参数和 shell 拼接不在支持范围内。
+- `evidence` 可引用 `PRD.md` 或根目录 `.`。允许在 `inScope` 规划新目录，如 `src/api/`。目录以斜线结尾。实现任务要依赖已有的需求任务，写入范围重叠时直接依赖前一个实现任务或拆分范围。
+
 ## 初始化暂停时
 
 普通讨论会暂停写入。回复「继续初始化」后，先核对原生状态，再从已确认的进度继续。正在等待回执时请勿重复提交。若上游写入失败或回执不明，请先核对原生面板。
@@ -70,7 +83,7 @@ TeamForge 负责规划，Agent Teams 负责保存草案、运行成员、调度�
 
 ## 测试
 
-`npm test` 运行扫描、校验、协议和状态测试。将 `DSH_MODULE_ROOT` 设为 DSH 的 `node_modules` 路径后，可额外运行基于宿主模块和模拟上游工具的依赖检查、预览和批准流程测试。
+`npm test` 运行扫描、校验、协议和状态测试。将 `DSH_MODULE_ROOT` 设为 DSH 的 `node_modules` 路径后，可额外运行基于宿主模块和模拟上游工具的依赖检查、预览和批准流程测试。将 `AGENT_TEAMS_ROOT` 设为本机 Agent Teams 包根目录，还可直接测试该版本的任务创建和完成校验规则。
 
 ## 致谢
 

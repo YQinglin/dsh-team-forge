@@ -50,16 +50,22 @@ export function matchesArguments(tool, actual, expected) {
  */
 export function matches(state, snapshot) {
   if (snapshot.team_id !== state.teamId || snapshot.phase !== 'staged') return false
+  if (snapshot.viewer !== undefined && snapshot.viewer !== 'captain') return false
+  if (state.teamName && snapshot.team_name !== undefined && snapshot.team_name !== state.teamName) return false
+  if (state.teamDescription && snapshot.description !== undefined && snapshot.description !== state.teamDescription) return false
   if (!Array.isArray(snapshot.members) || !Array.isArray(snapshot.tasks)) return false
   if (snapshot.members.length !== state.members.size || snapshot.tasks.length !== state.tasks.size) return false
+  if (new Set(snapshot.members.map(member => member?.name)).size !== state.members.size ||
+      new Set(snapshot.tasks.map(task => task?.id)).size !== state.tasks.size) return false
   return snapshot.members.every(member => {
-    const expected = state.members.get(member.name)
+    const expected = state.members.get(member?.name)
     return expected && (member.role ?? '') === expected.role &&
       ['provider','model','reasoning_effort','tool_policy'].every(key => expected[key] === undefined || member[key] === expected[key])
   }) && snapshot.tasks.every(task => {
-    const expected = [...state.tasks.values()].find(record => record.realId === task.id)?.args
+    const expected = [...state.tasks.values()].find(record => record.realId === task?.id)?.args
     return expected && task.status === 'pending' && task.subject === expected.subject &&
       task.kind === expected.kind && (task.assignee || '') === (expected.assignee || '') &&
+      (task.dependencies === undefined || Array.isArray(task.dependencies)) &&
       compare([...(task.dependencies ?? [])].sort(), [...expected.dependencies].sort()) &&
       [...amendmentFields, 'reviewedTaskId'].every(key => task[key] === undefined || compare(task[key], expected[key]))
   })
@@ -122,7 +128,7 @@ export function recordWrite(state, operation, result) {
   state.statusReady = false
   switch (operation.tool) {
     case 'create':
-      if (result.phase !== 'staged' || typeof result.team_id !== 'string') return false
+      if (result.phase !== 'staged' || typeof result.team_id !== 'string' || !result.team_id.trim()) return false
       state.teamId = result.team_id
       return true
     case 'add_member':
@@ -130,17 +136,19 @@ export function recordWrite(state, operation, result) {
       state.members.set(operation.member.name, operation.member)
       return true
     case 'create_task':
-      if (typeof result.task_id !== 'string' || [...state.ids.values()].includes(result.task_id)) return false
+      if (typeof result.task_id !== 'string' || !result.task_id.trim() || [...state.ids.values()].includes(result.task_id)) return false
       state.ids.set(operation.localId, result.task_id)
       state.tasks.set(operation.localId, { realId: result.task_id, args: operation.args })
       return true
     case 'edit_plan':
+      if (result.status !== 'staged' || result.team_id !== state.teamId) return false
       for (const member of operation.updatedMembers) state.members.set(member.name, member)
       for (const { localId, ...task } of operation.updates) state.tasks.set(localId, task)
       for (const id of operation.removedTasks) { state.ids.delete(id); state.tasks.delete(id) }
       for (const name of operation.removedMembers) state.members.delete(name)
       return true
     case 'amend_task':
+      if (result.task_id !== operation.args.task_id || result.status !== 'pending') return false
       state.tasks.get(operation.localId).args = operation.expected
       return true
     default:

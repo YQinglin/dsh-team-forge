@@ -5,7 +5,7 @@ import { safePath } from './scan.js'
 const kinds = new Set(['work', 'requirements', 'implementation', 'verification', 'review', 'integration'])
 const memberOptions = ['provider', 'model', 'reasoning_effort', 'executionPrompt', 'tool_policy']
 const levels = ['极低', '低', '中', '较高', '高', '极高']
-const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/
+const identifier = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value)
 const nonempty = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 4000
 const list = value => Array.isArray(value) && value.length <= 60 && value.every(nonempty)
 
@@ -61,6 +61,91 @@ function parallelism(tasks) {
   return { initial: widths[0] ?? 0, peakEstimate: Math.max(0, ...widths) }
 }
 
+// 计划命令只允许固定入口和普通相对路径，不解析 shell 表达式。
+export const verifyHint = '已有命令优先用 verifyScriptIds 填 profile.scripts 的 id。没有适用脚本时省略该字段，改用 verify 字符串数组填写实现后可运行的命令，如 ["dotnet build","dotnet test"] 或 ["pnpm --dir frontend run build"]。不要提前执行。'
+const plannedCommands = new Set(['go test ./...', 'cargo test', 'cargo check', 'mvn test', 'mvn verify', 'make test', 'make check', 'node --test', 'python -m unittest discover', 'swift test', 'gradle test'])
+const packageOptions = new Map([['npm', '--prefix'], ['pnpm', '--dir'], ['yarn', '--cwd']])
+
+/** 从受支持的验证命令中提取需复核的工作区路径，非法命令返回 null。
+ * @param command 规范化的单条命令。
+ */
+function commandPaths(command) {
+  if (plannedCommands.has(command)) return []
+  const parts = command.split(' ')
+  const runner = parts.shift()
+  const target = value => safePath(value) && value.split('/').every(part => /^[\w][\w.-]*$/.test(part))
+  if (packageOptions.has(runner)) {
+    const paths = []
+    if (parts[0] === packageOptions.get(runner) && target(parts[1])) {
+      parts.shift()
+      paths.push(parts.shift())
+    }
+    if (parts[0] === 'run') parts.shift()
+    else if (runner === 'npm' && parts[0] !== 'test') return null
+    return parts.length === 1 && /^(?:build|test|lint|typecheck|check|verify)(?::[\w][\w.-]*)*$/.test(parts[0]) ? paths : null
+  }
+  if (runner === 'dotnet' && ['build', 'test'].includes(parts[0])) parts.shift()
+  else if (runner === 'python' && parts[0] === '-m' && parts[1] === 'pytest') parts.splice(0, 2)
+  else if (runner !== 'pytest') return null
+  return parts.length <= 1 && parts.every(target) ? parts : null
+}
+
+/** 合并真实脚本和待实现命令，保留脚本来源供写入前复查。
+ * @param task 原始任务。
+ * @param out 规范化任务。
+ * @param context 本次校验的扫描、来源、路径、警告和错误收集器。
+ */
+function verification(task, out, { scan, sources, paths, warnings, issue }) {
+  const commands = new Set()
+  const planned = []
+  const { verifyScriptIds: ids = [], verify = [] } = task
+  const misplaced = []
+  if (!list(ids)) issue(out.id, 'verifyScriptIds', '需要脚本 ID 数组', verifyHint)
+  else for (const key of ids) {
+    const script = scan.profile.scripts.find(item => item.id === key.trim())
+    if (script) { commands.add(script.command); sources.add(script.source) }
+    else if (list(verify) && !verify.length && commandPaths(key.trim())) misplaced.push(key)
+    else issue(out.id, 'verifyScriptIds', '验证脚本不存在，请将命令文本放入 verify', verifyHint)
+  }
+  if (misplaced.length) warnings.push(out.id + ' 的 verifyScriptIds 中含命令文本，已按 verify 校验。')
+  if (!list(verify)) issue(out.id, 'verify', '需要非空命令组成的字符串数组', verifyHint)
+  else for (const raw of [...misplaced, ...verify]) {
+    const command = raw.trim().replace(/ +/g, ' ')
+    const script = scan.profile.scripts.find(item => item.command === command)
+    if (script) sources.add(script.source)
+    else {
+      const targets = commandPaths(command)
+      if (!targets || targets.some(protectedPath)) {
+        issue(out.id, 'verify', '暂不支持此命令或路径，请拆分为单条命令，禁止拼接 shell 指令', verifyHint)
+        continue
+      }
+      for (const target of targets) paths.add(target)
+      if (!commands.has(command)) planned.push(command)
+    }
+    commands.add(command)
+  }
+  if (planned.length) warnings.push(out.id + ' 的计划验证命令尚未执行，需在实现后核实并运行：' + planned.join('、'))
+  if (commands.size) out.verify = [...commands]
+  else if (out.kind === 'implementation' && list(ids) && list(verify) && !ids.length && !verify.length) {
+    issue(out.id, 'verify', '实现任务缺少验证命令', verifyHint)
+  }
+}
+
+/** 排除上游不允许更改的状态和敏感路径。
+ * @param value 工作区相对路径。
+ */
+function protectedPath(value) {
+  return /^(?:\.git|\.dsh|\.agent-teams)(?:\/|$)|(?:^|\/)(?:secrets(?:\/|$)|\.env(?:[./]|$)|id_rsa)/i.test(value)
+}
+
+/** 按上游目录以斜线结尾的规则判断范围覆盖关系。
+ * @param scope 文件或目录范围。
+ * @param file 目标路径。
+ */
+function covers(scope, file) {
+  return scope === file || (scope.endsWith('/') && (file === scope.slice(0, -1) || file.startsWith(scope)))
+}
+
 /** 校验内部草稿并将脚本引用解析为提交命令。
  * @param scan 同一会话的真实扫描记录。
  * @param input 模型生成的草稿。
@@ -76,15 +161,17 @@ export function validatePlan(scan, input, goal, maxMembers) {
     return { valid: false, errors, warnings }
   }
   const { name, description, difficulty, rationale, members, tasks } = input
-  if (!identifier.test(name ?? '')) issue('团队', 'name', '团队名称无效', '使用字母、数字、连字符或下划线')
-  if (!nonempty(description) || !levels.includes(difficulty) || !nonempty(rationale)) issue('团队', 'difficulty', '缺少目标、难度或分工理由', '结合本次需求范围及风险填写')
+  if (!identifier(name)) issue('团队', 'name', '团队名称无效', '使用字母、数字、连字符或下划线')
+  if (!nonempty(description)) issue('团队', 'description', '缺少团队目标', '填写本次需求范围')
+  if (!levels.includes(difficulty)) issue('团队', 'difficulty', '难度无效', '选择 ' + levels.join('、'))
+  if (!nonempty(rationale)) issue('团队', 'rationale', '缺少分工理由', '说明并行度和风险')
   if (!Array.isArray(members) || members.length < 1 || members.length > maxMembers) issue('团队', 'members', '成员数量超限', '配置 1 至 ' + maxMembers + ' 名子成员')
   if (!Array.isArray(tasks) || !tasks.length || tasks.length > 50) issue('团队', 'tasks', '任务数量无效', '配置 1 至 50 项任务')
   if (errors.length) return { valid: false, errors, warnings }
   const roster = new Map()
   for (const member of members) {
     const id = member?.name
-    if (!identifier.test(id ?? '') || ['captain', 'lead', 'leader'].includes(id.toLowerCase()) || roster.has(id.toLowerCase()) || !nonempty(member.role)) {
+    if (!identifier(id) || ['captain', 'lead', 'leader'].includes(id.toLowerCase()) || roster.has(id.toLowerCase()) || !nonempty(member.role)) {
       issue(id ?? '成员', 'name', '成员名称重复、无效、保留或角色缺失', '为每名子成员填写唯一名称和职责')
       continue
     }
@@ -100,50 +187,57 @@ export function validatePlan(scan, input, goal, maxMembers) {
   const ids = new Map()
   const assigned = new Set()
   const sources = new Set()
+  const paths = new Set()
   for (const task of tasks) {
     const id = task?.id
-    if (!identifier.test(id ?? '') || ids.has(id) || !nonempty(task.subject) || !kinds.has(task.kind)) {
-      issue(id ?? '任务', 'id', '任务 ID、标题或类型无效', '提供唯一 ID、非空标题和明确 kind')
+    if (!identifier(id) || ids.has(id)) {
+      issue(typeof id === 'string' ? id : '任务', 'id', '任务 ID 无效或重复', '使用唯一的字符串，如 api-1')
       continue
     }
+    if (!nonempty(task.subject)) issue(id, 'subject', '缺少标题', '填写简短任务标题')
+    if (!kinds.has(task.kind)) issue(id, 'kind', '任务类型无效', '选择 ' + [...kinds].join('、'))
+    if (!nonempty(task.subject) || !kinds.has(task.kind)) continue
     const out = { id, subject: task.subject.trim(), kind: task.kind, dependencies: [] }
     ids.set(id, out)
-    if (!list(task.dependencies) || new Set(task.dependencies).size !== task.dependencies.length) issue(id, 'dependencies', '依赖列表无效', '填写无重复的本地任务 ID')
-    else out.dependencies = task.dependencies
+    const dependencies = task.dependencies === undefined ? [] : task.dependencies
+    if (!list(dependencies) || new Set(dependencies).size !== dependencies.length) issue(id, 'dependencies', '依赖列表无效', '填写无重复的本地任务 ID')
+    else out.dependencies = dependencies
     if (task.shared === true && !task.assignee) {
       if (task.kind === 'review') issue(id, 'assignee', '审查必须指定独立成员', '分配独立审查者')
     } else if (typeof task.assignee !== 'string' || roster.get(task.assignee.toLowerCase())?.name !== task.assignee) issue(id, 'assignee', '负责人无效', '填写已声明成员，或明确标为共享任务')
     else { out.assignee = task.assignee; assigned.add(task.assignee) }
     if (task.description !== undefined && nonempty(task.description)) out.description = task.description.trim()
     if (task.kind !== 'work') {
-      if (!nonempty(task.objective) || !list(task.acceptance) || !task.acceptance.length) issue(id, 'acceptance', '质量任务合同缺失', '填写目标和可检查的验收项')
-      else { out.objective = task.objective.trim(); out.acceptance = task.acceptance }
+      if (!nonempty(task.objective)) issue(id, 'objective', '缺少任务目标', '填写可交付的目标')
+      else out.objective = task.objective.trim()
+      if (!list(task.acceptance) || !task.acceptance.length) issue(id, 'acceptance', '缺少验收项', '填写可检查的验收项数组')
+      else out.acceptance = task.acceptance
     } else {
       if (!list(task.acceptance) || !task.acceptance.length) issue(id, 'acceptance', '普通任务也需要基本验收项', '填写可观察的交付标准')
       else out.description = [out.description, '验收标准\n' + task.acceptance.map(item => '- ' + item).join('\n')].filter(Boolean).join('\n\n')
       if (task.codeChange === true || task.inScope?.length) issue(id, 'kind', '代码变更需要质量任务', '使用 implementation 并填写合同')
     }
     if (!list(task.evidence) || !task.evidence.length || task.evidence.some(file => file !== '.' && (!safePath(file) || !scan.evidence.has(file.replace(/\/$/, ''))))) issue(id, 'evidence', '缺少可追溯的范围依据', '引用扫描结果中的路径，空工作区可引用根目录')
-    else out.evidence = task.evidence
+    else out.evidence = task.evidence.map(value => value.replace(/\/$/, ''))
     for (const field of ['inScope', 'outOfScope']) {
       if (task[field] === undefined) continue
-      if (!list(task[field]) || task[field].some(value => !safePath(value))) issue(id, field, '范围路径无效', '使用工作区相对 POSIX 路径')
-      else out[field] = task[field]
+      if (!list(task[field])) { issue(id, field, '范围需要路径数组', '文件写完整路径，目录以 / 结尾'); continue }
+      const values = task[field].map(value => value.replace(/\/\*\*(?:\/\*)?$/, '/'))
+      if (values.some(value => !safePath(value) || /[*?]/.test(value) || (field === 'inScope' && protectedPath(value)))) {
+        issue(id, field, '范围路径无效或受保护', '使用工作区相对路径，目录用 src/，不要使用通配符、上级目录或团队状态目录')
+      } else out[field] = [...new Set(values.map(value => scan.directories?.has(value) ? value + '/' : value))]
     }
     if (out.inScope?.some(value => {
       const file = value.replace(/\/$/, '')
-      return !scan.evidence.has(file) && !out.evidence?.some(base => base === '.' ? !file.includes('/') : file.startsWith(base.replace(/\/$/, '') + '/'))
-    })) issue(id, 'inScope', '新增路径缺少已扫描的父目录依据', '列出父目录证据并在目标中说明新增内容')
-    const scriptIds = task.verifyScriptIds ?? []
-    if (!list(scriptIds) || (task.kind === 'implementation' && (!out.inScope?.length || !scriptIds.length))) issue(id, 'verifyScriptIds', '实现任务需要范围与真实验证命令', '引用扫描返回的脚本 ID')
-    else if (scriptIds.length) {
-      out.verify = []
-      for (const key of scriptIds) {
-        const script = scan.profile.scripts.find(item => item.id === key)
-        if (!script) issue(id, 'verifyScriptIds', '验证脚本不存在', '仅使用该工作区的脚本目录')
-        else { out.verify.push(script.command); sources.add(script.source) }
-      }
-    }
+      if (scan.evidence.has(file)) return value.endsWith('/') && scan.directories && !scan.directories.has(file)
+      const root = file.split('/')[0]
+      if (!scan.evidence.has(root)) return false
+      return !out.evidence?.some(base => (base === '.' || file.startsWith(base + '/')) &&
+        (!scan.directories || scan.directories.has(base === '.' ? root : base)))
+    })) issue(id, 'inScope', '新增路径缺少父目录依据或把文件当成目录', '引用已有父目录或 "."，新模块可引用需求文档')
+    if (task.kind === 'implementation' && !task.inScope?.length) issue(id, 'inScope', '实现任务缺少写入范围', '填写文件或目录，如 ["src/backend/"]')
+    if (out.inScope?.some(file => out.outOfScope?.some(scope => covers(scope, file)))) issue(id, 'outOfScope', '写入范围被排除', '移除与 inScope 冲突的排除项')
+    verification(task, out, { scan, sources, paths, warnings, issue })
     if (task.kind === 'review') out.reviewedTaskId = task.reviewedTaskId
   }
   for (const member of roster.values()) if (!assigned.has(member.name)) issue(member.name, 'assignee', '成员没有任务', '分配至少一项任务或移除成员')
@@ -158,15 +252,28 @@ export function validatePlan(scan, input, goal, maxMembers) {
   if (!normalizedTasks) issue('草案', 'dependencies', '依赖图有环', '移除不必要的前置关系')
   if (normalizedTasks) {
     const ancestors = new Map()
+    const implementations = []
+    const requirements = normalizedTasks.filter(task => task.kind === 'requirements')
     for (const task of normalizedTasks) {
       const parents = new Set(task.dependencies.flatMap(id => [id, ...(ancestors.get(id) ?? [])]))
       ancestors.set(task.id, parents)
+      if (task.kind === 'implementation') {
+        if (requirements.length && !requirements.some(req => parents.has(req.id))) {
+          issue(task.id, 'dependencies', '实现任务缺少需求前置条件', '直接或间接依赖需求任务 ' + requirements.map(req => req.id).join('、'))
+        }
+        for (const other of implementations) {
+          if (task.dependencies.includes(other.id)) continue
+          const overlap = task.inScope?.find(a => other.inScope?.some(b => covers(a, b) || covers(b, a)))
+          if (overlap) issue(task.id, 'inScope', '与 ' + other.id + ' 写入范围重叠：' + overlap, '拆分路径或在 dependencies 中直接加入 ' + other.id)
+        }
+        implementations.push(task)
+      }
       if (task.kind === 'integration' && normalizedTasks.some(review => review.kind === 'review' && !parents.has(review.id))) issue(task.id, 'dependencies', '集成缺少审查前置条件', '让集成依赖全部必要审查')
     }
   }
   if (errors.length) return { valid: false, errors, warnings }
-  const normalizedDraft = { name, description, difficulty, rationale, parallelism: parallelism(normalizedTasks), members: [...roster.values()], tasks: normalizedTasks }
-  return { valid: true, errors, warnings, normalizedDraft, sources: [...sources], planHash: createHash('sha256').update(canonical(normalizedDraft)).digest('hex') }
+  const normalizedDraft = { name, description: description.trim(), difficulty, rationale, parallelism: parallelism(normalizedTasks), members: [...roster.values()], tasks: normalizedTasks }
+  return { valid: true, errors, warnings, normalizedDraft, verificationPaths: [...paths], sources: [...sources], planHash: createHash('sha256').update(canonical(normalizedDraft)).digest('hex') }
 }
 
 /** 生成单项公开任务调用参数。
