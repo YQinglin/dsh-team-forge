@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { currentScripts, scanWorkspace } from '../src/scan.js'
 import { validatePlan, taskArguments } from '../src/plan.js'
 import { matches, matchesArguments, nextWrite, recordWrite } from '../src/session.js'
+import { checkTarget, managementNext, operations } from '../src/management.js'
 
 const log = { debug() {}, warn() {} }
 const signal = new AbortController().signal
@@ -148,6 +149,18 @@ test('高难度需求保留完整质量链，各实现独立审查并汇合到�
   assert(!validatePlan(scan, plan, '需求', 6).valid)
 })
 
+test('归档只允许队长确认同一团队，拦截身份、阶段和数量变化', () => {
+  const snapshot = { viewer: 'captain', team_id: 'a', team_name: 'A', phase: 'staged', members: [], tasks: [] }
+  for (const change of [{ viewer: 'dev' }, { team_id: 'b' }, { team_name: 'B' }, { phase: 'running' }, { members: [{}] }, { tasks: [{}] }]) {
+    const op = {}
+    checkTarget(op, snapshot)
+    assert.equal(managementNext(op).status, 'awaiting_confirmation')
+    op.confirmed = true
+    checkTarget(op, { ...snapshot, ...change })
+    assert.equal(managementNext(op).status, 'blocked')
+  }
+})
+
 const runtimeRoot = process.env.DSH_MODULE_ROOT
 test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runtimeRoot }, async t => {
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -263,4 +276,93 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   write('approve', { confirmation: '确认启动' }, { team_id: one.name, status: 'running' })
   assert.deepEqual((await step(2)).messages, [])
   assert.equal(section.text({ agent }), '')
+
+  const say = (turn, text) => step(turn, [{ source: { kind: 'user' }, content: [{ type: 'text', text }] }])
+  const deletion = { agent, name: 'agent_teams_delete', arguments: {}, token: {} }
+  Object.assign(snapshot, { team_name: one.name, viewer: 'captain', phase: 'running' })
+  assert.equal(run('--reset').kind, 'error')
+  assert.equal(run('--delete').kind, 'error')
+  for (const key of Object.keys(operations)) tools.set('agent_teams_' + key, {})
+  const inventory = run('--tools').text
+  assert.equal(Object.keys(operations).length, 14)
+  const native = () => {
+    for (const key of Object.keys(operations)) {
+      const name = 'agent_teams_' + key
+      assert(inventory.includes(name))
+      assert.equal(guard({ agent, name, arguments: {} }), undefined, name)
+    }
+  }
+  native()
+  assert.equal(run('--status').kind, 'success')
+  assert.match(queued.content[0].text, /agent_teams_status/)
+  await step(3, [queued])
+  status()
+  native()
+  assert.equal(run('新需求').kind, 'success')
+  await step(4, [queued])
+  status()
+  native()
+  run('新需求')
+  await step(5, [queued])
+  await say(6, '取消')
+  native()
+  run('新需求')
+  await step(7, [queued])
+  assert(guard(deletion))
+  assert.equal(run('--native 给 dev 发送进度提醒').kind, 'success')
+  assert.match(queued.content[0].text, /给 dev 发送进度提醒/)
+  native()
+
+  assert.equal(run('--delete').kind, 'success')
+  await step(8, [queued])
+  assert.equal((await next()).tool, 'agent_teams_status')
+  status()
+  assert.equal((await next()).confirm, '确认删除团队')
+  assert(guard(deletion))
+  await say(9, '取消删除')
+  assert.equal(section.text({ agent }), '')
+  await say(10, '删除团队')
+  status()
+  await next()
+  await say(11, '确认删除团队')
+  assert(guard(deletion))
+  snapshot.team_id = 'different'
+  status()
+  assert.equal((await next()).status, 'blocked')
+  assert(guard(deletion))
+  snapshot.team_id = one.name
+  await say(12, '删除团队')
+  status()
+  await next()
+  await say(13, '确认删除团队')
+  status()
+  assert.deepEqual(await next(), { tool: 'agent_teams_delete', args: {} })
+  assert(guard({ ...deletion, arguments: { force: true } }))
+  assert.equal(guard(deletion), undefined)
+  assert(guard(deletion))
+  emit(deletion.name, { isError: true, error: { message: '归档失败' } }, deletion.token)
+  assert.equal((await next()).status, 'blocked')
+  assert(guard(deletion))
+
+  // 模拟初始化期间脚本变化，删除不应依赖已过期的工作区证据。
+  assert.equal(run('重新规划').kind, 'success')
+  await step(14, [queued])
+  const scan = await execute('team_forge_scan', {})
+  assert((await execute('team_forge_validate', { scanId: scan.scanId, draftJson: JSON.stringify(one) })).valid)
+  emit('agent_teams_status', { isError: true, error: { message: 'you do not lead or belong to any active team yet' } })
+  write('create', (await next()).args, { team_id: one.name, phase: 'staged' })
+  snapshot.phase = 'staged'
+  await writeFile(join(dir, 'package.json'), '{}')
+  const pre = name => handlers.get('tools/pre-execute')({ agent, name }, async () => ({ kind: 'allow' }))
+  assert.equal((await pre('agent_teams_add_member')).kind, 'deny')
+  await say(15, '删除团队')
+  status()
+  assert.equal((await next()).team.phase, 'staged')
+  await say(16, '确认删除团队')
+  status()
+  assert.equal((await pre(deletion.name)).kind, 'allow')
+  write('delete', {}, { deleted: true, team_name: one.name })
+  native()
+  assert.equal(section.text({ agent }), '')
+  assert.equal(run('重新建队').kind, 'success')
 })

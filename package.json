@@ -1,6 +1,6 @@
 {
   "name": "dsh-team-forge",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "TeamForge · AI 团队工坊，根据需求规划成员、任务依赖和质量门禁。创建和运行团队需安装并启用 @nanmicoder/dsh-agent-teams。",
   "type": "module",
   "main": "src/index.js",

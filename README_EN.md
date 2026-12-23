@@ -37,7 +37,21 @@ The current session leads the team. Agent Teams saves a staged draft with at lea
 | `改：增加独立审查人员` | Request an independent reviewer. Give a reason when changing a task contract. |
 | `确认启动` | Approve the displayed plan where chat approval is available. |
 | `继续初始化` | Check upstream state and resume. If the records disagree, inspect the native panel. |
-| `取消` | Stop planning. Discard saved drafts separately in the native panel. |
+| `取消` | Exit planning and return control to Agent Teams, keeping the saved draft. |
+
+## Use native Agent Teams tools
+
+| Command | Effect |
+|---|---|
+| `/team-forge --tools` | Check which of the 14 public tools are registered. Host and upstream permissions still apply. |
+| `/team-forge --status` | Ask the session to retrieve team status, tasks and messages. |
+| `/team-forge --native` | Exit planning and clear local progress while preserving the upstream team and tasks. |
+| `/team-forge --native Reassign task-002 to dev` | Exit planning and ask the session to use native tools for the request. |
+| `/team-forge --delete` | Request archival of the current captain’s team. The Chinese message `删除团队` also works. |
+
+During initialization TeamForge checks writes against the validated plan. After launch, cancellation or discovery of an existing team, use native tools directly for plan edits, membership, task assignment, claims, updates, contract amendments, messaging and resumption. Agent Teams enforces role, phase and approval rules. Exiting planning ends the local initialization session.
+
+**Archiving interrupts members and replaces any previous archive with the same name.** In the captain session, review the team name, phase and counts, then reply with `确认删除团队` to confirm or `取消删除` to cancel. TeamForge checks status again before calling `agent_teams_delete`. Tasks and mailboxes are archived and project files remain untouched. This works even if initialization stalled.
 
 ## Compatibility and tests
 

@@ -5,6 +5,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { scanWorkspace, currentScripts, currentPaths } from './scan.js'
 import { validatePlan } from './plan.js'
 import { baseTools, matches, matchesArguments, nextWrite, prefix, recordWrite } from './session.js'
+import { operations, deleteRequest, managementNext, managementRules, checkTarget } from './management.js'
 
 // 命令名、工具名和可直接读取的结构化工具结果定义。
 export const name = 'dsh-team-forge'
@@ -21,6 +22,16 @@ const controls = /^(?:确认启动[。！!]?|取消[。！!]?|继续初始化[�
 const noTeam = /^you do not lead or belong to any active team yet(?:$|[.(\s])/i
 const deny = reason => ({ reason })
 
+/** 为新计划分配独立的回执和 ID 映射。
+ * @param workspace 当前工作目录。
+ * @param goal 本轮规划目标。
+ * @param preview 是否只预览。
+ */
+function newPlan(workspace, goal, preview = false) {
+  return { workspace, goal, preview, revision: 0, members: new Map(), tasks: new Map(),
+    ids: new Map(), statusReady: false, phase: 'preview' }
+}
+
 /** 核对提交计划仍引用当前工作区内的文件和脚本。
  * @param scan 先前的扫描记录。
  * @param plan 规范化后的计划。
@@ -35,7 +46,7 @@ async function currentEvidence(scan, plan, log) {
  * @param messages 当步收到的新消息。
  */
 function userText(messages) {
-  return messages.filter(message => message.source.kind === 'user')
+  return messages.filter(message => message.source?.kind === 'user')
     .flatMap(message => message.content.filter(block => block.type === 'text').map(block => block.text))
     .join('\n').trim()
 }
@@ -122,8 +133,11 @@ export function apply(ctx, config = {}) {
   const cwd = agent => resolve(agent.session.header.cwd ?? process.cwd())
   const active = ({ agent }) => {
     const state = current(agent)
-    return Boolean(state && !state.done && !state.cancelled && state.workspace === cwd(agent))
+    return Boolean(state && !state.done && state.workspace === cwd(agent))
   }
+  const planning = exec => active(exec) && !current(exec.agent).management
+  const missingTools = (agent, keys) => keys.map(key => prefix + key).filter(key => !ctx.tools.get(key, agent))
+  const queue = (agent, text) => agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
 
   ctx.systemPrompt.section({
     name,
@@ -132,18 +146,20 @@ export function apply(ctx, config = {}) {
     text: ({ agent, scope }) => {
       const captain = agent ?? scope
       if (!active({ agent: captain })) return ''
+      if (current(captain).management) return managementRules
       return current(captain).preview ? previewRules : planningRules
     }
   })
 
   ctx.tools.register(defineTool({
     name: 'team_forge_next',
-    description: '读取当前可执行的操作及其准确参数，查询本身不写入团队。',
+    description: '读取初始化或删除的下一步及准确参数，查询本身不写入团队。',
     parameters: {},
     output,
     async execute(_args, exec) {
       if (!active(exec)) throw new Error('当前未激活团队初始化')
       const state = current(exec.agent)
+      if (state.management) return managementNext(state.management)
       if (state.preview) return { status: 'preview', missing: [] }
       const missing = capabilities(ctx, exec.agent)
       if (missing.length) return { status: 'blocked', missing, reason: dependencyMessage(missing) }
@@ -153,26 +169,47 @@ export function apply(ctx, config = {}) {
 
   ctx.commands.register({
     name: commandName,
-    description: 'TeamForge 规划并保存待启动草案，需启用 @nanmicoder/dsh-agent-teams。--preview 可独立预览',
-    input: { hint: '[--preview] <目标>' },
+    description: '初始化团队、查询状态或删除团队。--tools 查看上游能力，--native 交还原生管理。',
+    input: { hint: '[--preview] <目标> | --status | --delete | --tools | --native [操作要求]' },
     handler({ agent, rawInput }) {
+      const input = rawInput.trim()
+      const old = current(agent)
+      if (input === '--tools') {
+        const lines = Object.entries(operations).map(([key, label]) =>
+          label + ' ' + prefix + key + (ctx.tools.get(prefix + key, agent) ? '（已注册）' : '（未开放）'))
+        return { kind: 'success', text: ['当前会话的 Agent Teams 工具。规划中可用 --native 退出规划并交还原生管理。', ...lines].join('\n') }
+      }
+      if (old?.busy || old?.management?.pending) return { kind: 'error', text: '写入尚未结束，请等待回执。' }
+      if (/^--native(?:\s|$)/u.test(input)) {
+        const instruction = input.slice('--native'.length).trim()
+        if (instruction && !Object.keys(operations).some(key => ctx.tools.get(prefix + key, agent))) {
+          return { kind: 'error', text: dependencyMessage(baseTools.map(key => prefix + key)) }
+        }
+        sessions.delete(agent)
+        if (instruction) queue(agent, '请使用 Agent Teams 原生工具处理以下要求。\n' + instruction)
+        return { kind: 'success', text: '已退出 TeamForge 规划，保留原生团队。可直接使用 Agent Teams 的可用工具。' }
+      }
+      if (input === '--status' || input === '--delete') {
+        const missing = missingTools(agent, input === '--status' ? ['status'] : ['status', 'delete'])
+        if (missing.length) return { kind: 'error', text: dependencyMessage(missing) }
+        queue(agent, input === '--status' ? '仅调用 agent_teams_status 查询并展示当前团队状态。' : '/' + commandName + ' --delete')
+        return { kind: 'success', text: '正在核对当前团队。' }
+      }
+      if (input.startsWith('--') && !/^--preview(?:\s|$)/u.test(input)) return { kind: 'error', text: '未知选项，请使用 --tools、--native、--status、--delete 或 --preview。' }
       const preview = /^--preview(?:\s|$)/u.test(rawInput.trim())
       const goal = preview ? rawInput.trim().replace(/^--preview\s*/u, '').trim() : rawInput.trim()
       if (!goal) return { kind: 'error', text: '用法 /team-forge [--preview] <目标>' }
-      const old = current(agent)
-      if (old && !old.done && !old.cancelled && old.teamId && old.workspace === cwd(agent)) {
+      if (old?.management && !old.management.error) return { kind: 'error', text: '请先完成删除或回复「取消删除」。' }
+      if (old && !old.done && old.teamId && old.workspace === cwd(agent)) {
         return { kind: 'error', text: '当前会话已有初始化草案，请回复「改：…」「继续初始化」或「取消」。' }
       }
       if (!preview) {
         const missing = capabilities(ctx, agent)
         if (missing.length) return { kind: 'error', text: dependencyMessage(missing) }
       }
-      const state = {
-        workspace: cwd(agent), goal, preview, revision: 0, members: new Map(), tasks: new Map(),
-        ids: new Map(), statusReady: false, phase: 'preview'
-      }
+      const state = newPlan(cwd(agent), goal, preview)
       sessions.set(agent, state)
-      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '/' + commandName + ' ' + rawInput.trim() }] }))
+      queue(agent, '/' + commandName + ' ' + input)
       return { kind: 'success', text: preview ? '开始只读评估。' : '开始规划。会先保存原生待启动草案，批准前暂勿在面板启动。' }
     }
   })
@@ -184,7 +221,7 @@ export function apply(ctx, config = {}) {
     output,
     async execute(_args, exec) {
       const state = current(exec.agent)
-      if (!state || state.workspace !== cwd(exec.agent)) throw new Error('请先运行 /team-forge')
+      if (!planning(exec)) throw new Error('请先运行 /team-forge')
       if (state.authorizedTurn !== state.turn || (state.displayed && !state.editReason)) throw new Error('已经展示的草案需要用户明确要求修改')
       state.scan = await scanWorkspace(state.workspace, exec.signal, log)
       state.scanId = randomUUID()
@@ -192,7 +229,7 @@ export function apply(ctx, config = {}) {
       if (state.plan) { state.plan = undefined; state.displayed = undefined }
       return { scanId: state.scanId, profile: state.scan.profile }
     }
-  }), { when: active })
+  }), { when: planning })
 
   ctx.tools.register(defineTool({
     name: validateTool,
@@ -207,7 +244,7 @@ export function apply(ctx, config = {}) {
       if (!state?.scan || args.scanId !== state.scanId || state.workspace !== cwd(exec.agent)) throw new Error('扫描已失效，请重新扫描')
       if (state.authorizedTurn !== state.turn) throw new Error('当前讨论不修改方案')
       if (state.displayed && !state.editReason) throw new Error('修改已展示版本需要用户明确提出修改')
-      if (state.busy || state.done || state.cancelled) throw new Error('当前阶段不能调整草案')
+      if (state.busy || state.done) throw new Error('当前阶段不能调整草案')
       if (args.draftJson.length > 100000) throw new Error('草案超过大小上限')
       const previous = state.plan
       let input
@@ -233,7 +270,7 @@ export function apply(ctx, config = {}) {
       state.phase = 'validated'
       return { ...result, revision: state.revision }
     }
-  }), { when: active })
+  }), { when: planning })
 
   ctx.tools.register(defineTool({
     name: presentTool,
@@ -251,15 +288,48 @@ export function apply(ctx, config = {}) {
         note: canApprove ? '已保存，尚未启动。回复「确认启动」「改：…」或「取消」。' :
           '已保存，尚未启动。请在原生面板批准，也可回复「改：…」或「取消」。' }
     }
-  }), { when: active })
+  }), { when: planning })
 
   ctx.on('agent/pre-step', async ({ agent, messages, turn, signal }, next) => {
     const decision = await next()
-    const state = current(agent)
-    if (!state || state.cancelled || decision.kind === 'reject') return decision
-    signal.throwIfAborted()
-    if (state.workspace !== cwd(agent)) { state.cancelled = true; return decision }
+    if (decision.kind === 'reject') return decision
+    let state = current(agent)
+    if (state?.turn === turn || state?.management?.pending || state?.busy) return decision
     const text = userText(messages)
+    if (!state && (!deleteRequest.test(text) || !ctx.tools.get(prefix + 'status', agent))) return decision
+    signal.throwIfAborted()
+    if (state && state.workspace !== cwd(agent)) {
+      sessions.delete(agent)
+      return decision
+    }
+    const op = state?.management
+    if (deleteRequest.test(text)) {
+      const missing = missingTools(agent, ['status', 'delete'])
+      const previous = op ? op.previous : state
+      sessions.set(agent, { workspace: cwd(agent), turn, management: {
+        previous, error: missing.length ? dependencyMessage(missing) : undefined
+      } })
+      return decision
+    }
+    if (op) {
+      if (/^确认删除团队[。！!]?$/u.test(text)) {
+        if (!op.presented || op.confirmed || op.error || turn <= state.turn) op.error = '删除确认已失效，请重新发起删除。'
+        else op.confirmed = true
+        op.checked = false
+        state.turn = turn
+        return decision
+      }
+      // 取消、其他话题或过期确认均撤销删除授权，恢复先前的规划。
+      state = op.previous
+      if (!state) { sessions.delete(agent); return decision }
+      sessions.set(agent, state)
+      if (/^取消(?:删除)?[。！!]?$/u.test(text)) {
+        state.turn = turn
+        state.statusReady = false
+        return decision
+      }
+    }
+    if (!state || state.done) return decision
     if (state.turn !== turn) {
       if (state.preview && state.turn !== undefined) { sessions.delete(agent); return decision }
       state.turn = turn
@@ -267,17 +337,17 @@ export function apply(ctx, config = {}) {
       state.statusReady = false
       if (state.authorizedTurn === undefined && text.startsWith('/' + commandName + ' ')) state.authorizedTurn = turn
       if (controls.test(text)) {
-        if (text.startsWith('取消')) state.cancelled = true
-        else if (text.startsWith('改') && !state.cancelled && !state.done) {
+        if (text.startsWith('取消')) sessions.delete(agent)
+        else if (text.startsWith('改')) {
           state.editReason = text
           state.authorizedTurn = turn
           state.displayed = undefined
           state.needsRevision = true
-        } else if (text.startsWith('继续初始化') && !state.blocked && !state.cancelled && !state.done) {
+        } else if (text.startsWith('继续初始化') && !state.blocked) {
           state.retryRequested = Boolean(state.failure)
           state.authorizedTurn = turn
         } else if (text.startsWith('确认启动') && ctx.tools.get(prefix + 'approve', agent) &&
-          state.displayed?.revision === state.revision && state.displayed.turn < turn && !state.cancelled && !state.done && !state.failure && !state.blocked) {
+          state.displayed?.revision === state.revision && state.displayed.turn < turn && !state.failure && !state.blocked) {
           state.confirmation = text
           state.authorizedTurn = turn
         }
@@ -288,7 +358,7 @@ export function apply(ctx, config = {}) {
 
   ctx.on('tools/pre-execute', async (exec, next) => {
     const state = current(exec.agent)
-    if (active(exec) && state.plan && !state.preview && exec.name.startsWith(prefix) && exec.name !== prefix + 'status' &&
+    if (planning(exec) && state.plan && !state.preview && exec.name.startsWith(prefix) && exec.name !== prefix + 'status' &&
         !await currentEvidence(state.scan, state.plan, log)) {
       state.statusReady = false
       state.displayed = undefined
@@ -301,7 +371,14 @@ export function apply(ctx, config = {}) {
   ctx.tools.guard(exec => {
     const state = current(exec.agent)
     if (!state || !exec.name.startsWith(prefix) || exec.name === prefix + 'status' || state.done) return
-    if (state.workspace !== cwd(exec.agent) || state.cancelled) return deny('初始化已结束，请通过原生面板处理保留的草案。')
+    if (state.workspace !== cwd(exec.agent)) return deny('工作区已变化，请重新核对团队。')
+    const op = state.management
+    if (op) {
+      if (exec.name !== prefix + 'delete' || managementNext(op).tool !== exec.name ||
+          !matchesArguments('delete', exec.arguments, {})) return deny('请先核对当前团队，在后续轮次确认删除并复查状态。')
+      op.pending = { token: exec.token }
+      return
+    }
     if (state.preview) return deny('当前仅支持预览。')
     const missing = capabilities(ctx, exec.agent)
     if (missing.length) return deny(dependencyMessage(missing))
@@ -315,13 +392,31 @@ export function apply(ctx, config = {}) {
       state.busy = { tool, token: exec.token }
       return
     }
-    if (!operation || operation.blocked || tool !== operation.tool || !matchesArguments(tool, exec.arguments, operation.args)) return deny('调用与已校验的下一项操作不符。')
+    if (!operation || operation.blocked || tool !== operation.tool || !matchesArguments(tool, exec.arguments, operation.args)) return deny('调用与已校验的下一项操作不符。如需转交原生管理，请使用 /team-forge --native。')
     state.busy = { ...operation, token: exec.token }
   })
 
   ctx.on('tools/result', (exec, result) => {
     const state = current(exec.agent)
     if (!state) return
+    const op = state.management
+    if (op) {
+      if (exec.name === prefix + 'status' && !op.pending) {
+        if (result.isError) op.error = noTeam.test(result.error?.message ?? '') ? '当前没有可删除的团队。' : '无法核对团队状态，请重新发起删除。'
+        else checkTarget(op, result.value)
+      } else if (exec.name === 'team_forge_next' && !result.isError && result.value?.status === 'awaiting_confirmation' && op.checked) {
+        op.presented = true
+      } else if (exec.name === prefix + 'delete' && op.pending && op.pending.token === exec.token) {
+        op.pending = undefined
+        if (!result.isError && result.value?.deleted === true && result.value.team_name === op.target.name) {
+          sessions.delete(exec.agent)
+        } else {
+          op.error = '删除失败或回执不符，请核对原生团队状态后重新发起。'
+          log.warn('团队归档未确认：%s', result.error?.message ?? op.error)
+        }
+      }
+      return
+    }
     if (exec.name === validateTool && !result.isError && result.value?.valid) { state.needsRevision = false; return }
     if (exec.name === presentTool && !result.isError && result.value?.revision === state.revision) {
       state.displayed = { revision: state.revision, turn: state.turn }
@@ -329,6 +424,11 @@ export function apply(ctx, config = {}) {
       return
     }
     if (exec.name === prefix + 'status' && !state.busy && !state.done) {
+      if (!state.preview && !state.teamId && !result.isError && result.value?.team_id) {
+        // 已有原生团队不属于本次初始化，立即交还上游管理。
+        sessions.delete(exec.agent)
+        return
+      }
       observeStatus(state, result)
       return
     }
