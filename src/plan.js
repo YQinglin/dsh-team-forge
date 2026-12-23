@@ -146,13 +146,43 @@ function covers(scope, file) {
   return scope === file || (scope.endsWith('/') && (file === scope.slice(0, -1) || file.startsWith(scope)))
 }
 
+/** 按本地小时为当前插件实例分配团队名，同一份草案复用首次分配的名称。
+ * @param registry 当前小时已分配的工作区和团队标识集合。
+ * @param state 初始化会话，保存基础名和完整名称。
+ * @param base 已校验的草案名称。
+ * @param now 本机当前时间。
+ */
+export function teamName(registry, state, base, now = new Date()) {
+  const saved = state.naming
+  if (saved && (base === saved.base || base === saved.full)) return saved.full
+  if (state.teamId) return base
+  const pad = value => String(value).padStart(2, '0')
+  const hour = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours())
+  if (registry.hour !== hour) {
+    registry.hour = hour
+    registry.used = new Set()
+  }
+  // 保留完整时间和序号，避免上游截断超过 48 字符的团队标识。
+  const stem = base.replace(/-\d{8}-\d{2}(?:-\d{2,})?$/, '')
+  for (let n = 1; ; n++) {
+    const suffix = '-' + hour + (n === 1 ? '' : '-' + pad(n))
+    const full = stem.slice(0, 48 - suffix.length).replace(/[-_]+$/, '') + suffix
+    const key = state.workspace + '\0' + full.toLowerCase().replace(/[-_]+/g, '-')
+    if (registry.used.has(key)) continue
+    if (!state.preview) registry.used.add(key)
+    state.naming = { base, full }
+    return full
+  }
+}
+
 /** 校验内部草稿并将脚本引用解析为提交命令。
  * @param scan 同一会话的真实扫描记录。
  * @param input 模型生成的草稿。
  * @param goal 用户本轮目标与修改文本。
  * @param maxMembers 配置的建议人数上限。
+ * @param resolveName 校验通过后生成最终名称的函数，省略时保留输入名称。
  */
-export function validatePlan(scan, input, goal, maxMembers) {
+export function validatePlan(scan, input, goal, maxMembers, resolveName = value => value) {
   const errors = []
   const warnings = [...scan.profile.truncated]
   const issue = (object, field, reason, suggestion) => errors.push({ object, field, reason, suggestion })
@@ -272,7 +302,7 @@ export function validatePlan(scan, input, goal, maxMembers) {
     }
   }
   if (errors.length) return { valid: false, errors, warnings }
-  const normalizedDraft = { name, description: description.trim(), difficulty, rationale, parallelism: parallelism(normalizedTasks), members: [...roster.values()], tasks: normalizedTasks }
+  const normalizedDraft = { name: resolveName(name), description: description.trim(), difficulty, rationale, parallelism: parallelism(normalizedTasks), members: [...roster.values()], tasks: normalizedTasks }
   return { valid: true, errors, warnings, normalizedDraft, verificationPaths: [...paths], sources: [...sources], planHash: createHash('sha256').update(canonical(normalizedDraft)).digest('hex') }
 }
 

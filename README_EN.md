@@ -26,6 +26,8 @@ Preview scans the workspace and validates a proposed plan without saving a team 
 
 ## Create a team
 
+New team names include the local date and hour of draft validation, for example `slotbook-20261223-13`. Within the same plugin instance and workspace, repeated names in that hour receive suffixes such as `-02` and `-03`. Previews do not reserve names. Edits and retries keep the assigned name. The counter resets on restart.
+
 ```text
 /team-forge Add a date filter to the orders page
 ```

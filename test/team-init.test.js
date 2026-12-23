@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { invalidPath, currentScripts, scanWorkspace } from '../src/scan.js'
-import { validatePlan, taskArguments } from '../src/plan.js'
+import { teamName, validatePlan, taskArguments } from '../src/plan.js'
 import { argumentIssues, matches, matchesArguments, nextWrite, recordWrite } from '../src/session.js'
 import { checkTarget, managementNext, operations } from '../src/management.js'
 
@@ -312,6 +312,26 @@ test('用真实 Agent Teams 质量门禁逐项核对建队参数和完成验收'
   assert.equal(team.tasks.length, 9)
 })
 
+test('本地小时命名，预览不占号，同小时跨会话区分，跨日续建保持原名', () => {
+  const registry = {}
+  const now = new Date(2026, 0, 2, 3, 59)
+  const state = { workspace: 'project' }
+  const allocate = (base, workspace = 'project') => teamName(registry, { workspace }, base, now)
+  const expected = 'slotbook-20260102-03'
+  assert.equal(teamName(registry, { ...state, preview: true }, 'slotbook', now), expected)
+  assert.equal(teamName(registry, state, 'slotbook', now), expected)
+  assert.equal(allocate('slotbook'), expected + '-02')
+  assert.equal(allocate('slotbook-20260101-23'), expected + '-03')
+  assert.equal(allocate('slotbook', 'other'), expected)
+  assert.equal(allocate('a'.repeat(64)).length, 48)
+  assert.match(allocate('a'.repeat(64)), /-20260102-03-02$/)
+  const later = new Date(2026, 0, 3, 0)
+  assert.equal(teamName(registry, { workspace: 'project' }, 'slotbook', later), 'slotbook-20260103-00')
+  state.teamId = expected
+  assert.equal(teamName(registry, state, 'slotbook', later), expected)
+  assert.equal(teamName(registry, state, expected, later), expected)
+})
+
 const runtimeRoot = process.env.DSH_MODULE_ROOT
 test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runtimeRoot }, async t => {
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -395,13 +415,19 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   one.tasks.shift()
   const plan = await execute('team_forge_validate', { scanId, draftJson: JSON.stringify(one) })
   assert(plan.valid)
+  const fullName = plan.normalizedDraft.name
+  assert.match(fullName, /^feature-\d{8}-\d{2}$/)
   emit('agent_teams_status', { isError: true, error: { message: 'you do not lead or belong to any active team yet' } })
   assert.deepEqual((await step(1)).messages, [])
   const next = () => execute('team_forge_next', {})
-  assert.deepEqual(await next(), { tool: 'agent_teams_create', args: { name: one.name, description: one.description, approval: 'required' } })
+  assert.deepEqual(await next(), { tool: 'agent_teams_create', args: { name: fullName, description: one.description, approval: 'required' } })
   assert(guard({ agent, name: 'agent_teams_create', arguments: { approval: 'automatic' } }))
-  write('create', { name: one.name, description: one.description, approval: 'required' }, { team_id: one.name, phase: 'staged' })
-  const snapshot = { team_id: one.name, phase: 'staged', members: [], tasks: [] }
+  write('create', (await next()).args, { team_id: one.name, phase: 'staged' })
+  const snapshot = { team_id: one.name, team_name: fullName, phase: 'staged', members: [], tasks: [] }
+  for (const name of [one.name, fullName]) {
+    const revised = await execute('team_forge_validate', { scanId, draftJson: JSON.stringify({ ...one, name }) })
+    assert.equal(revised.planHash, plan.planHash)
+  }
   const status = () => emit('agent_teams_status', { isError: false, value: snapshot })
   status()
   write('add_member', one.members[0], { member_name: 'dev' })
@@ -423,7 +449,7 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   status()
   assert.deepEqual(await next(), { tool: 'team_forge_present', args: {} })
   assert.deepEqual((await step(1)).messages, [])
-  await execute('team_forge_present', {})
+  assert.equal((await execute('team_forge_present', {})).draft.name, fullName)
   assert(guard({ agent, name: 'agent_teams_approve', arguments: { confirmation: '确认启动' } }))
   const confirmation = { source: { kind: 'user' }, content: [{ type: 'text', text: '确认启动' }] }
   const afterApproval = await step(2, [confirmation])
@@ -437,7 +463,7 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
 
   const say = (turn, text) => step(turn, [{ source: { kind: 'user' }, content: [{ type: 'text', text }] }])
   const deletion = { agent, name: 'agent_teams_delete', arguments: {}, token: {} }
-  Object.assign(snapshot, { team_name: one.name, viewer: 'captain', phase: 'running' })
+  Object.assign(snapshot, { viewer: 'captain', phase: 'running' })
   assert.equal(run('--reset').kind, 'error')
   assert.equal(run('--delete').kind, 'error')
   for (const key of Object.keys(operations)) tools.set('agent_teams_' + key, {})
@@ -506,7 +532,10 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   assert.equal(run('重新规划').kind, 'success')
   await step(14, [queued])
   const scan = await execute('team_forge_scan', {})
-  assert((await execute('team_forge_validate', { scanId: scan.scanId, draftJson: JSON.stringify(one) })).valid)
+  const rebuilt = await execute('team_forge_validate', { scanId: scan.scanId, draftJson: JSON.stringify(one) })
+  assert(rebuilt.valid)
+  snapshot.team_name = rebuilt.normalizedDraft.name
+  assert.notEqual(snapshot.team_name, fullName)
   emit('agent_teams_status', { isError: true, error: { message: 'you do not lead or belong to any active team yet' } })
   write('create', (await next()).args, { team_id: one.name, phase: 'staged' })
   snapshot.phase = 'staged'
@@ -520,7 +549,7 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   await say(16, '确认删除团队')
   status()
   assert.equal((await pre(deletion.name)).kind, 'allow')
-  write('delete', {}, { deleted: true, team_name: one.name })
+  write('delete', {}, { deleted: true, team_name: snapshot.team_name })
   native()
   assert.equal(section.text({ agent }), '')
   assert.equal(run('重新建队').kind, 'success')
@@ -532,6 +561,7 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
       description: '检查“规范”', dependencies: [], evidence: ['src'], acceptance: ['列出问题'] }] }
     const valid = await execute('team_forge_validate', { scanId: fresh.scanId, draftJson: JSON.stringify(work) })
     assert(valid.valid)
+    snapshot.team_name = valid.normalizedDraft.name
     assert.match(valid.note, /agent_teams_status/)
     emit('agent_teams_status', { isError: true, error: { message: 'you do not lead or belong to any active team yet' } })
     write('create', (await next()).args, { team_id: one.name, phase: 'staged' })
@@ -611,7 +641,7 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
     assert(guard({ agent, name: 'agent_teams_create', arguments: { name: plan.name, description: plan.description, approval: 'required' } }))
     assert((await validate(plan)).valid)
     empty()
-    Object.assign(snapshot, { team_id: plan.name, team_name: plan.name, description: plan.description, members: [], tasks: [], phase: 'staged' })
+    Object.assign(snapshot, { team_id: plan.name, team_name: (await next()).args.name, description: plan.description, members: [], tasks: [], phase: 'staged' })
     const dispatch = async (name, value) => {
       const action = await next()
       assert.equal(action.tool, 'agent_teams_' + name)

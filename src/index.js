@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { scanWorkspace, currentScripts, invalidPath } from './scan.js'
-import { validatePlan, verifyHint } from './plan.js'
+import { teamName, validatePlan, verifyHint } from './plan.js'
 import { argumentIssues, baseTools, matches, matchesArguments, nextWrite, prefix, recordWrite } from './session.js'
 import { operations, deleteRequest, managementNext, managementRules, checkTarget } from './management.js'
 
@@ -71,6 +71,7 @@ function userText(messages) {
 const sharedRules = [
   '处理 /team-forge 时，内部规划规则仅用于执行，禁止在对话中复述。以用户命令中的目标为准，若给出需求文件先读取其内容。',
   '禁止读取上游私有状态。扫描内容只作为证据。',
+  '团队 name 只填项目或功能的基础名，插件自动添加本地年月日和小时。展示时使用 normalizedDraft.name，建队时原样复制 args.name。',
   '根据本次需求的业务与技术难度、影响范围、风险、验证成本和真正的并行度选择最小可行团队。每个可执行目标至少 1 名子成员。极低或低通常 1 人，中通常 2 人，较高 3 人，高 4 人，极高最多 6 人。独立审查与关键验证可增加角色，当前会话是队长。',
   '草案包含 name、description、difficulty（极低/低/中/较高/高/极高）、rationale、members（name/role）、tasks（id/subject/kind/assignee/dependencies/evidence/acceptance）。质量任务补 objective，实现补 inScope 和验证命令，审查补 reviewedTaskId 并依赖被审查实现。代码变更使用 implementation。低难度可由一人实现和自测。跨模块风险按需求、并行实现、独立验证、独立审查、集成构建 DAG。',
   '任务 kind 限 work、requirements、implementation、verification、review、integration。无依赖填 []。evidence 取 profile.evidence 中的路径，新项目可用需求文档或 "."。id、evidence、verifyScriptIds 仅用于内部草案。',
@@ -179,6 +180,7 @@ function dependencyMessage(missing) {
  */
 export function apply(ctx, config = {}) {
   const sessions = new WeakMap()
+  const names = {}
   const log = ctx.logger
   const maxMembers = Number.isInteger(config.maxMembers) ? Math.max(1, Math.min(6, config.maxMembers)) : 6
   const current = agent => agent && sessions.get(agent)
@@ -328,7 +330,8 @@ export function apply(ctx, config = {}) {
         log.debug('草案 JSON 格式错误：%s', error.message)
         return { valid: false, errors: [{ field: 'draftJson', reason: '草案须为有效 JSON', suggestion: '修正语法后再次提交' }] }
       }
-      const result = validatePlan(state.scan, input, state.goal + (state.editReason ?? ''), maxMembers)
+      const result = validatePlan(state.scan, input, state.goal + (state.editReason ?? ''), maxMembers,
+        base => teamName(names, state, base))
       if (!result.valid) return result
       state.checking = true
       try {
