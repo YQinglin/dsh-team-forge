@@ -7,6 +7,18 @@ const compare = (a, b) => canonical(a) === canonical(b)
 const amendmentFields = ['objective', 'acceptance', 'verify', 'inScope', 'outOfScope']
 const editableFields = ['subject', 'description', 'assignee', 'dependencies']
 
+/** 核对写入参数。仅创建任务时，上游将省略的依赖列表默认为空数组。
+ * @param tool 去掉上游前缀的工具名。
+ * @param actual 宿主调用参数。
+ * @param expected 已校验的操作参数。
+ */
+export function matchesArguments(tool, actual, expected) {
+  if (tool === 'create_task' && actual && typeof actual === 'object' && !Array.isArray(actual)) {
+    return compare({ dependencies: [], ...actual }, expected)
+  }
+  return compare(actual, expected)
+}
+
 /** 核对公开快照和已确认写入的回执。
  * @param state 当前初始化状态。
  * @param snapshot 上游公开状态。

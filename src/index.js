@@ -3,8 +3,8 @@ import { resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { scanWorkspace, currentScripts, currentPaths } from './scan.js'
-import { canonical, validatePlan } from './plan.js'
-import { baseTools, matches, nextWrite, prefix, recordWrite } from './session.js'
+import { validatePlan } from './plan.js'
+import { baseTools, matches, matchesArguments, nextWrite, prefix, recordWrite } from './session.js'
 
 // 命令名、工具名和可直接读取的结构化工具结果定义。
 export const name = 'dsh-team-forge'
@@ -311,11 +311,11 @@ export function apply(ctx, config = {}) {
     const operation = nextWrite(state)
     if (tool === 'approve') {
       if (operation || !state.confirmation || state.displayed?.revision !== state.revision ||
-          !ctx.tools.get(exec.name, exec.agent) || !canonicalMatch(exec.arguments, { confirmation: state.confirmation })) return deny('需要用户在后续轮次明确批准刚展示的完整草案。')
+          !ctx.tools.get(exec.name, exec.agent) || !matchesArguments(tool, exec.arguments, { confirmation: state.confirmation })) return deny('需要用户在后续轮次明确批准刚展示的完整草案。')
       state.busy = { tool, token: exec.token }
       return
     }
-    if (!operation || operation.blocked || tool !== operation.tool || !canonicalMatch(exec.arguments, operation.args)) return deny('调用与已校验的下一项操作不符。')
+    if (!operation || operation.blocked || tool !== operation.tool || !matchesArguments(tool, exec.arguments, operation.args)) return deny('调用与已校验的下一项操作不符。')
     state.busy = { ...operation, token: exec.token }
   })
 
@@ -358,14 +358,6 @@ export function apply(ctx, config = {}) {
       state.teamDescription = operation.args.description
     }
   })
-}
-
-/** 比较宿主传入参数与插件生成的规范参数。
- * @param actual 宿主调用参数。
- * @param expected 规范调用参数。
- */
-function canonicalMatch(actual, expected) {
-  return canonical(actual) === canonical(expected)
 }
 
 /** 将权威状态返回应用到会话，绝不根据模型转述恢复 ID。

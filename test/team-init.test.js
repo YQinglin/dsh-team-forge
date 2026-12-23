@@ -7,7 +7,7 @@ import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { currentScripts, scanWorkspace } from '../src/scan.js'
 import { validatePlan, taskArguments } from '../src/plan.js'
-import { matches, nextWrite, recordWrite } from '../src/session.js'
+import { matches, matchesArguments, nextWrite, recordWrite } from '../src/session.js'
 
 const log = { debug() {}, warn() {} }
 const signal = new AbortController().signal
@@ -67,6 +67,20 @@ test('阻止自审、循环依赖和越界路径', async t => {
     change(plan)
     assert.equal(validatePlan(scan, plan, '需求', 6).valid, false)
   }
+})
+
+test('创建任务仅允许省略空依赖，保留其他参数与真实依赖的严格校验', () => {
+  const args = { subject: '梳理需求', kind: 'work', assignee: 'dev', description: '验收标准\n- 输出清单' }
+  const expected = { ...args, dependencies: [] }
+  assert(matchesArguments('create_task', args, expected))
+  assert(matchesArguments('create_task', expected, expected))
+  for (const change of [{ dependencies: null }, { dependencies: ['other'] }, { description: '变更' }, { resume: true }]) {
+    assert(!matchesArguments('create_task', { ...args, ...change }, expected))
+  }
+  const dependent = { ...args, dependencies: ['task-001'] }
+  assert(!matchesArguments('create_task', args, dependent))
+  assert(matchesArguments('create_task', dependent, dependent))
+  assert(!matchesArguments('edit_plan', args, expected))
 })
 
 test('按依赖换真实 ID，核对草案回执及后续修改', async t => {
@@ -227,8 +241,13 @@ test('DSH 公开工具定义驱动命令、暂存与用户批准', { skip: !runt
   write('add_member', one.members[0], { member_name: 'dev' })
   snapshot.members.push(one.members[0])
   status()
-  const args = taskArguments(plan.normalizedDraft.tasks[0], new Map())
-  write('create_task', args, { task_id: 'real-id' })
+  const { tool, args } = await next()
+  assert.equal(tool, 'agent_teams_create_task')
+  const { dependencies, ...withoutDependencies } = args
+  assert.deepEqual(dependencies, [])
+  const exec = { agent, name: tool, arguments: withoutDependencies }
+  assert.deepEqual(await handlers.get('tools/pre-execute')(exec, async () => ({ kind: 'allow' })), { kind: 'allow' })
+  write('create_task', withoutDependencies, { task_id: 'real-id' })
   snapshot.tasks.push({ ...args, id: 'real-id', status: 'pending' })
   status()
   assert.deepEqual(await next(), { tool: 'team_forge_present', args: {} })

@@ -1,6 +1,10 @@
 # 版本记录
 
-## 0.1.3 · 待发布
+## 0.1.4
+
+- 修复无依赖任务省略 `dependencies` 时被守卫误拒、导致初始化无法继续的问题。仍严格校验非空依赖和其他任务参数。
+
+## 0.1.3
 
 - 插件更名为 TeamForge，包名与插件 ID 更新为 `dsh-team-forge`，命令改为 `/team-forge`。升级前请处理旧草案并停用 `olo-team-init`。
 - 支持独立运行 `/team-forge --preview <目标>`，无须启用 Agent Teams。
